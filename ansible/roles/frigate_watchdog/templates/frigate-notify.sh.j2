@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Queue-and-flush Telegram notifier. Messages are spooled to disk first and
+# flushed in order, so nothing is lost while Telegram is unreachable; the
+# watchdog timer retries the flush every minute.
+# Usage: frigate-notify <message...>  |  frigate-notify --flush
+set -euo pipefail
+
+spool_dir="{{ frigate_watchdog_spool_dir }}"
+spool_max_files="{{ frigate_watchdog_spool_max_files }}"
+telegram_bot_token="{{ frigate_watchdog_telegram_bot_token }}"
+telegram_chat_id="{{ frigate_watchdog_telegram_chat_id }}"
+
+send_telegram() {
+  curl -fsS -m 10 --retry 2 -X POST \
+    --data-urlencode "chat_id=${telegram_chat_id}" \
+    --data-urlencode "text=$1" \
+    -K - >/dev/null <<EOF
+url = "https://api.telegram.org/bot${telegram_bot_token}/sendMessage"
+EOF
+}
+
+enqueue() {
+  local spool_file
+  spool_file="$(mktemp "${spool_dir}/$(date +%s%N)-XXXXXX")"
+  printf '%s\n' "$1" > "${spool_file}"
+}
+
+prune_spool() {
+  find "${spool_dir}" -maxdepth 1 -type f | sort | head -n "-${spool_max_files}" | xargs -r rm -f
+}
+
+flush_spool() {
+  local spool_file
+  while read -r spool_file; do
+    [ -n "${spool_file}" ] || continue
+    send_telegram "$(cat "${spool_file}")" || return 1
+    rm -f "${spool_file}"
+  done <<<"$(find "${spool_dir}" -maxdepth 1 -type f | sort)"
+}
+
+main() {
+  if [ "${1:-}" != "--flush" ] && [ "$#" -gt 0 ]; then
+    local message
+    message="[$(hostname)] $*"
+    echo "${message}"
+    if [ -z "${telegram_bot_token}" ] || [ -z "${telegram_chat_id}" ]; then
+      exit 0
+    fi
+    enqueue "${message}"
+  fi
+  if [ -z "${telegram_bot_token}" ] || [ -z "${telegram_chat_id}" ]; then
+    exit 0
+  fi
+  prune_spool
+  if ! flush_spool; then
+    echo "frigate-notify: Telegram unreachable, $(find "${spool_dir}" -maxdepth 1 -type f | wc -l) message(s) queued"
+  fi
+}
+
+main "$@"

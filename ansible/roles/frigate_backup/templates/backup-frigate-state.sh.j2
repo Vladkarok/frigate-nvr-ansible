@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+backup_dir="{{ frigate_backup_dir }}"
+keep_count="{{ frigate_backup_keep_count }}"
+config_dir="{{ frigate_storage_root }}/config"
+timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+tmp_dir="$(mktemp -d)"
+archive_path="${backup_dir}/frigate-state-${timestamp}.tar.gz"
+
+cleanup() {
+  rm -rf "${tmp_dir}"
+}
+
+trap cleanup EXIT
+
+[ -s "${config_dir}/frigate.db" ] || {
+  echo "backup-frigate-state: missing or empty ${config_dir}/frigate.db" >&2
+  exit 1
+}
+
+python3 - <<'PY' "${config_dir}/frigate.db" "${tmp_dir}/frigate.db"
+import sqlite3
+import sys
+
+src_path = sys.argv[1]
+dst_path = sys.argv[2]
+
+src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+dst = sqlite3.connect(dst_path)
+try:
+    with dst:
+        src.backup(dst)
+    check = dst.execute("PRAGMA quick_check").fetchone()
+    if not check or check[0] != "ok":
+        raise RuntimeError(f"SQLite backup failed quick_check: {check}")
+finally:
+    dst.close()
+    src.close()
+PY
+
+for extra_file in .jwt_secret config.yml backup_config.yaml; do
+  if [ -f "${config_dir}/${extra_file}" ]; then
+    cp "${config_dir}/${extra_file}" "${tmp_dir}/${extra_file}"
+  fi
+done
+
+tar -C "${tmp_dir}" -czf "${archive_path}" .
+
+find "${backup_dir}" -maxdepth 1 -type f -name 'frigate-state-*.tar.gz' -printf '%T@ %p\n' \
+  | sort -nr \
+  | awk 'NR > '"${keep_count}"' {print $2}' \
+  | xargs -r rm -f

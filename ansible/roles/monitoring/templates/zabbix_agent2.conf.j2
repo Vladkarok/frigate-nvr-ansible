@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+PidFile=/run/zabbix/zabbix_agent2.pid
+LogType=system
+Hostname={{ monitoring_hostname }}
+ServerActive={{ monitoring_server }}:10051
+# No Server directive: passive checks and the TCP listener are disabled.
+TLSConnect=psk
+TLSAccept=psk
+TLSPSKIdentity={{ monitoring_psk_identity }}
+TLSPSKFile=/etc/zabbix/agent.psk
+Timeout=10
+DenyKey=system.run[*]

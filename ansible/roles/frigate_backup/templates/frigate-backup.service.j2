@@ -1,0 +1,9 @@
+[Unit]
+Description=Back up Frigate database and auth state
+After=docker.service
+OnFailure=frigate-alert@%n.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/bin/backup-frigate-state.sh

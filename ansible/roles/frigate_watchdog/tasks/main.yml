@@ -1,0 +1,78 @@
+---
+- name: Ensure watchdog state and notification spool directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+  loop:
+    - "{{ frigate_watchdog_state_dir }}"
+    - "{{ frigate_watchdog_spool_dir }}"
+
+- name: Install Frigate notification helper
+  ansible.builtin.template:
+    src: frigate-notify.sh.j2
+    dest: /usr/local/bin/frigate-notify
+    owner: root
+    group: root
+    mode: "0750"
+  no_log: true
+
+- name: Install Frigate segment health helper
+  ansible.builtin.copy:
+    src: frigate-segment-check.py
+    dest: /usr/local/bin/frigate-segment-check
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Install Frigate recording watchdog script
+  ansible.builtin.template:
+    src: frigate-recording-watchdog.sh.j2
+    dest: /usr/local/bin/frigate-recording-watchdog.sh
+    owner: root
+    group: root
+    mode: "0750"
+  no_log: true
+
+- name: Install Frigate failure alert unit
+  ansible.builtin.template:
+    src: frigate-alert@.service.j2
+    dest: /etc/systemd/system/frigate-alert@.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: frigate_watchdog_alert_unit
+
+- name: Install Frigate watchdog service unit
+  ansible.builtin.template:
+    src: frigate-watchdog.service.j2
+    dest: /etc/systemd/system/frigate-watchdog.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: frigate_watchdog_service_unit
+
+- name: Install Frigate watchdog timer unit
+  ansible.builtin.template:
+    src: frigate-watchdog.timer.j2
+    dest: /etc/systemd/system/frigate-watchdog.timer
+    owner: root
+    group: root
+    mode: "0644"
+  register: frigate_watchdog_timer_unit
+
+- name: Reload systemd after watchdog unit changes
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: >
+    frigate_watchdog_alert_unit.changed
+    or frigate_watchdog_service_unit.changed
+    or frigate_watchdog_timer_unit.changed
+
+- name: Enable and start Frigate watchdog timer
+  ansible.builtin.systemd_service:
+    name: frigate-watchdog.timer
+    enabled: true
+    state: started

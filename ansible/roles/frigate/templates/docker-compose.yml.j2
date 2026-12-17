@@ -1,0 +1,66 @@
+services:
+{% if frigate_mqtt_enabled | default(false) %}
+  mosquitto:
+    image: eclipse-mosquitto:{{ frigate_mosquitto_image_tag }}
+    container_name: mosquitto
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - {{ frigate_compose_project_dir }}/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    networks:
+      - frigate
+
+{% endif %}
+  frigate:
+    image: ghcr.io/blakeblackshear/frigate:{{ frigate_image_tag }}
+    container_name: frigate
+    restart: unless-stopped
+    shm_size: "512mb"
+    security_opt:
+      - no-new-privileges:true
+{% if frigate_mqtt_enabled | default(false) %}
+    depends_on:
+      - mosquitto
+{% endif %}
+    environment:
+      TZ: {{ frigate_timezone }}
+    volumes:
+      - {{ frigate_storage_root }}/config:/config
+      - {{ frigate_storage_root }}/media:/media/frigate
+      - type: tmpfs
+        target: /tmp/cache
+        tmpfs:
+          size: {{ frigate_tmp_cache_size_bytes }}
+    ports:
+      - "{{ (frigate_bind_address ~ ':') if (frigate_bind_address | default('') | length > 0) else '' }}{{ frigate_internal_https_port }}:8971"
+      - "{{ frigate_webrtc_port }}:{{ frigate_webrtc_port }}/tcp"
+      - "{{ frigate_webrtc_port }}:{{ frigate_webrtc_port }}/udp"
+    networks:
+      - frigate
+{% if frigate_notify_enabled | default(false) %}
+
+  frigate-notify:
+    image: ghcr.io/0x2142/frigate-notify:{{ frigate_notify_image_tag }}
+    container_name: frigate-notify
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      frigate:
+        condition: service_healthy
+{% if frigate_mqtt_enabled | default(false) %}
+      mosquitto:
+        condition: service_started
+{% endif %}
+    environment:
+      TZ: {{ frigate_timezone }}
+    volumes:
+      - {{ frigate_compose_project_dir }}/frigate-notify.yml:/app/config.yml:ro
+    networks:
+      - frigate
+{% endif %}
+
+networks:
+  frigate:
+    name: {{ frigate_docker_network }}

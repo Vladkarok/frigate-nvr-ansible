@@ -1,0 +1,310 @@
+mqtt:
+{% if frigate_mqtt_enabled | default(false) %}
+  enabled: true
+  host: {{ frigate_mqtt_host }}
+  port: {{ frigate_mqtt_port }}
+{% else %}
+  enabled: false
+{% endif %}
+
+tls:
+  enabled: {{ frigate_tls_enabled | default(false) | bool | lower }}
+
+detectors:
+  {{ frigate_detector_name }}:
+    type: {{ frigate_detector_type }}
+    device: {{ frigate_detector_device }}
+
+model:
+  width: {{ frigate_model_width }}
+  height: {{ frigate_model_height }}
+  input_tensor: {{ frigate_model_input_tensor }}
+  input_pixel_format: {{ frigate_model_input_pixel_format }}
+  path: {{ frigate_model_path }}
+  labelmap_path: {{ frigate_model_labelmap_path }}
+
+{% if frigate_classification_custom | default({}) | length > 0 %}
+classification:
+  custom:
+{% for classification_name, classification in frigate_classification_custom.items() %}
+    {{ classification_name }}:
+      enabled: {{ classification.enabled | default(true) | bool | lower }}
+      name: {{ classification.name | default(classification_name) }}
+      threshold: {{ classification.threshold | default(0.8) }}
+{% if classification.object_config is defined %}
+      object_config:
+{% if classification.object_config.objects is defined %}
+        objects:
+{% for object_name in classification.object_config.objects %}
+          - {{ object_name }}
+{% endfor %}
+{% endif %}
+{% if classification.object_config.classification_type is defined %}
+        classification_type: {{ classification.object_config.classification_type }}
+{% endif %}
+{% endif %}
+{% endfor %}
+
+{% endif %}
+notifications:
+  enabled: {{ frigate_notifications_enabled | bool | lower }}
+  email: {{ frigate_notifications_email | to_json }}
+  cooldown: {{ frigate_notifications_cooldown }}
+
+{% if frigate_cameras | length > 0 %}
+go2rtc:
+{% if frigate_go2rtc_ffmpeg_templates | default({}) | length > 0 %}
+  ffmpeg:
+{% for tmpl_name, tmpl_args in frigate_go2rtc_ffmpeg_templates.items() %}
+    {{ tmpl_name }}: {{ tmpl_args | to_json }}
+{% endfor %}
+{% endif %}
+  streams:
+{% for camera in frigate_cameras %}
+{% set main_stream_name = camera.main_stream_name | default(camera.name) %}
+{% set detect_stream_name = camera.detect_stream_name | default(camera.name ~ '_sub' if camera.sub_rtsp_url is defined and camera.sub_rtsp_url else main_stream_name) %}
+{% set talk_stream_name = camera.talk_stream_name | default(camera.name ~ '_twoway') %}
+{% set main_source = camera.main_rtsp_url ~ '#backchannel=0' %}
+    {{ main_stream_name }}:
+{% if camera.audio_mode | default('aac_opus') == 'video_only' %}
+      - "ffmpeg:{{ main_source }}#video=copy"
+{% elif camera.audio_mode | default('aac_opus') == 'aac_transcode' %}
+      - "ffmpeg:{{ main_source }}#video=copy#audio=aac"
+      - "ffmpeg:{{ main_stream_name }}#audio=opus"
+{% elif camera.audio_mode | default('aac_opus') == 'ffmpeg_copy_opus' %}
+      - "ffmpeg:{{ main_source }}#input=rtsp_fast#video=copy#audio=copy"
+      - "ffmpeg:{{ main_stream_name }}#audio=opus"
+{% else %}
+      - "{{ main_source }}"
+      - "ffmpeg:{{ main_stream_name }}#audio=opus"
+{% endif %}
+{% if camera.sub_rtsp_url is defined and camera.sub_rtsp_url %}
+{% set sub_source = camera.sub_rtsp_url ~ '#backchannel=0' %}
+    {{ detect_stream_name }}:
+{% if camera.audio_mode | default('aac_opus') == 'video_only' %}
+      - "ffmpeg:{{ sub_source }}#video=copy"
+{% else %}
+      - "{{ sub_source }}"
+{% endif %}
+{% if camera.audio_mode | default('aac_opus') == 'ffmpeg_copy_opus' %}
+    {{ detect_stream_name }}_live:
+      - "ffmpeg:{{ detect_stream_name }}#input=rtsp_fast#video=copy#audio=copy"
+      - "ffmpeg:{{ detect_stream_name }}_live#audio=opus"
+{% endif %}
+{% endif %}
+{% if camera.two_way_talk | default(false) %}
+    {{ talk_stream_name }}:
+      - "{{ camera.main_rtsp_url }}"
+{% if camera.audio_mode | default('aac_opus') != 'video_only' %}
+      - "ffmpeg:{{ talk_stream_name }}#audio=opus"
+{% endif %}
+{% endif %}
+{% endfor %}
+  webrtc:
+    candidates:
+{% for candidate in frigate_webrtc_candidates %}
+      - {{ candidate }}
+{% endfor %}
+
+cameras:
+{% for camera in frigate_cameras %}
+{% set main_stream_name = camera.main_stream_name | default(camera.name) %}
+{% set detect_stream_name = camera.detect_stream_name | default(camera.name ~ '_sub' if camera.sub_rtsp_url is defined and camera.sub_rtsp_url else main_stream_name) %}
+{% set talk_stream_name = camera.talk_stream_name | default(camera.name ~ '_twoway') %}
+  {{ camera.name }}:
+    ffmpeg:
+{% if camera.ffmpeg_retry_interval is defined and camera.ffmpeg_retry_interval is not none %}
+      # Seconds to wait before restarting a crashed/unreachable ffmpeg input
+      # (Frigate default 10). Longer intervals reduce restart churn for cameras
+      # with known periodic outages.
+      retry_interval: {{ camera.ffmpeg_retry_interval }}
+{% endif %}
+      output_args:
+{% if camera.record_output_args is defined and camera.record_output_args is not none %}
+{% if camera.record_output_args is string %}
+        record: {{ camera.record_output_args | to_json }}
+{% else %}
+        record:
+{% for arg in camera.record_output_args %}
+          - {{ arg | to_json }}
+{% endfor %}
+{% endif %}
+{% else %}
+        record: {{ 'preset-record-generic-audio-copy' if camera.audio_mode | default('aac_opus') != 'video_only' else 'preset-record-generic' }}
+{% endif %}
+      inputs:
+{% if camera.record_from_camera | default(false) %}
+        # Record straight from the camera instead of via the go2rtc restream.
+        # Cameras that emit unset/non-monotonic RTP timestamps can leave the
+        # restream's record consumer writing audio-only segments indefinitely
+        # ("Invalid or missing video stream"); reading the camera directly
+        # recovers those timestamps. Costs one extra RTSP session per camera.
+        - path: {{ camera.main_rtsp_url }}
+          input_args: preset-rtsp-generic
+{% else %}
+        # Ask go2rtc explicitly for a video track. Each stream also carries an
+        # audio-only producer (the "#audio=opus" source used by WebRTC live);
+        # a record consumer that reconnects while the camera is unreachable can
+        # otherwise bind to it and keep writing audio-only segments forever.
+        - path: rtsp://127.0.0.1:8554/{{ main_stream_name }}?video{{ '&audio' if camera.audio_mode | default('aac_opus') != 'video_only' else '' }}
+          input_args: preset-rtsp-restream
+{% endif %}
+          roles:
+            - record
+{% if camera.enable_audio_detection | default(false) and camera.audio_mode | default('aac_opus') != 'video_only' %}
+            - audio
+{% endif %}
+        - path: rtsp://127.0.0.1:8554/{{ detect_stream_name }}
+          input_args: preset-rtsp-restream
+          roles:
+            - detect
+    detect:
+      enabled: {{ camera.detect_enabled | default(true) | bool | lower }}
+      fps: {{ camera.detect_fps | default(5) }}
+      width: {{ camera.detect_width | default(640) }}
+      height: {{ camera.detect_height | default(360) }}
+{% if camera.detect_max_disappeared is defined and camera.detect_max_disappeared is not none %}
+      max_disappeared: {{ camera.detect_max_disappeared }}
+{% endif %}
+{% if camera.detect_stationary_interval is defined and camera.detect_stationary_interval is not none %}
+      stationary:
+        interval: {{ camera.detect_stationary_interval }}
+{% endif %}
+{% if
+  (camera.motion_masks is defined and camera.motion_masks | length > 0) or
+  (camera.motion_skip_motion_threshold is defined and camera.motion_skip_motion_threshold is not none) or
+  (camera.motion_lightning_threshold is defined and camera.motion_lightning_threshold is not none)
+%}
+    motion:
+{% if camera.motion_lightning_threshold is defined and camera.motion_lightning_threshold is not none %}
+      lightning_threshold: {{ camera.motion_lightning_threshold }}
+{% endif %}
+{% if camera.motion_skip_motion_threshold is defined and camera.motion_skip_motion_threshold is not none %}
+      skip_motion_threshold: {{ camera.motion_skip_motion_threshold }}
+{% endif %}
+{% if camera.motion_masks is defined and camera.motion_masks | length > 0 %}
+      mask:
+{% for mask_name, mask in camera.motion_masks.items() %}
+        {{ mask_name }}:
+          coordinates: {{ mask.coordinates }}
+{% if mask.friendly_name is defined %}
+          friendly_name: {{ mask.friendly_name }}
+{% endif %}
+{% if mask.enabled is defined %}
+          enabled: {{ mask.enabled | bool | lower }}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% endif %}
+    objects:
+      track:
+{% for object_name in camera.objects_track | default(['person']) %}
+        - {{ object_name }}
+{% endfor %}
+{% if camera.objects_filters is defined and camera.objects_filters | length > 0 %}
+      filters:
+{% for filter_name, filter_cfg in camera.objects_filters.items() %}
+        {{ filter_name }}:
+{% if filter_cfg.min_score is defined %}
+          min_score: {{ filter_cfg.min_score }}
+{% endif %}
+{% if filter_cfg.threshold is defined %}
+          threshold: {{ filter_cfg.threshold }}
+{% endif %}
+{% if filter_cfg.min_area is defined %}
+          min_area: {{ filter_cfg.min_area }}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% if camera.snapshots_enabled | default(false) %}
+    snapshots:
+      enabled: true
+      bounding_box: {{ camera.snapshots_bounding_box | default(true) | bool | lower }}
+{% if camera.snapshots_required_zones is defined and camera.snapshots_required_zones | length > 0 %}
+      required_zones:
+{% for zone_name in camera.snapshots_required_zones %}
+        - {{ zone_name }}
+{% endfor %}
+{% endif %}
+      retain:
+        default: {{ camera.snapshots_retain_days | default(14) }}
+{% endif %}
+    live:
+      streams:
+        Main Stream: {{ main_stream_name }}
+{% if detect_stream_name != main_stream_name %}
+        Sub Stream: {{ detect_stream_name ~ '_live' if camera.audio_mode | default('aac_opus') == 'ffmpeg_copy_opus' else detect_stream_name }}
+{% endif %}
+{% if camera.two_way_talk | default(false) %}
+        Two-Way Talk: {{ talk_stream_name }}
+{% endif %}
+{% if camera.record_enabled | default(false) %}
+    record:
+      enabled: true
+      continuous:
+        days: {{ camera.record_continuous_days | default(0) }}
+      alerts:
+        retain:
+          days: {{ camera.record_alert_days | default(camera.record_continuous_days | default(0)) }}
+          mode: all
+      detections:
+        retain:
+          days: {{ camera.record_detection_days | default(camera.record_continuous_days | default(0)) }}
+          mode: all
+{% endif %}
+{% if camera.zones is defined and camera.zones | length > 0 %}
+    zones:
+{% for zone_name, zone in camera.zones.items() %}
+      {{ zone_name }}:
+        coordinates: {{ zone.coordinates }}
+{% if zone.loitering_time is defined %}
+        loitering_time: {{ zone.loitering_time }}
+{% endif %}
+{% if zone.inertia is defined %}
+        inertia: {{ zone.inertia }}
+{% endif %}
+{% if zone.objects is defined and zone.objects | length > 0 %}
+        objects:
+{% for object_name in zone.objects %}
+          - {{ object_name }}
+{% endfor %}
+{% endif %}
+{% if zone.friendly_name is defined %}
+        friendly_name: {{ zone.friendly_name }}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% if
+  (camera.review_alert_labels is defined and camera.review_alert_labels | length > 0) or
+  (camera.review_alert_required_zones is defined and camera.review_alert_required_zones | length > 0)
+%}
+    review:
+      alerts:
+{% if camera.review_alert_labels is defined and camera.review_alert_labels | length > 0 %}
+        labels:
+{% for label in camera.review_alert_labels %}
+          - {{ label }}
+{% endfor %}
+{% endif %}
+{% if camera.review_alert_required_zones is defined and camera.review_alert_required_zones | length > 0 %}
+        required_zones:
+{% for zone_name in camera.review_alert_required_zones %}
+          - {{ zone_name }}
+{% endfor %}
+{% endif %}
+{% endif %}
+{% if camera.notifications_enabled is defined %}
+    notifications:
+      enabled: {{ camera.notifications_enabled | bool | lower }}
+{% endif %}
+{% endfor %}
+{% else %}
+cameras:
+  dummy_camera:
+    enabled: false
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:554/rtsp
+          roles:
+            - detect
+{% endif %}

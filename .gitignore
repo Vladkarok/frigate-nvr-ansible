@@ -1,0 +1,11 @@
+.ansible/
+.vault_pass
+.env
+.venv/
+__pycache__/
+*.retry
+*.pem
+*.key
+*.pub
+ansible/group_vars/all/vault.yml
+errors.log

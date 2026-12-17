@@ -1,0 +1,167 @@
+---
+- name: Create Docker keyring directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install Docker repository key
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/debian/gpg
+    dest: /etc/apt/keyrings/docker.asc
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Configure Docker apt repository
+  ansible.builtin.template:
+    src: docker.sources.j2
+    dest: /etc/apt/sources.list.d/docker.sources
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install Docker engine and compose plugin
+  ansible.builtin.apt:
+    name:
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-ce
+      - docker-ce-cli
+      - "docker-compose-plugin={{ docker_compose_plugin_version }}"
+      - python3-requests
+    state: present
+    update_cache: true
+    allow_downgrade: true
+
+- name: Configure Docker daemon log rotation
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Render Docker daemon log rotation config
+  ansible.builtin.template:
+    src: daemon.json.j2
+    dest: /etc/docker/daemon.json
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart docker
+
+- name: Ensure Docker service is enabled
+  ansible.builtin.service:
+    name: docker
+    enabled: true
+    state: started
+  when: not ansible_check_mode
+
+- name: Create Frigate directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ frigate_compose_project_dir }}"
+    - "{{ frigate_storage_root }}"
+    - "{{ frigate_storage_root }}/config"
+    - "{{ frigate_storage_root }}/media"
+
+- name: Mount dedicated Frigate media disk
+  when: frigate_media_disk_label | default('') | length > 0
+  block:
+    - name: Check that the Frigate media disk label exists
+      ansible.builtin.stat:
+        path: "/dev/disk/by-label/{{ frigate_media_disk_label }}"
+      register: docker_frigate_media_disk_device
+
+    - name: Verify the Frigate media disk is attached and labeled
+      ansible.builtin.assert:
+        that:
+          - docker_frigate_media_disk_device.stat.exists
+        fail_msg: >-
+          Expected a formatted ext4 disk with label '{{ frigate_media_disk_label }}'
+          at /dev/disk/by-label/{{ frigate_media_disk_label }} (or set frigate_media_disk_label to "" to use the root disk).
+
+    - name: Check whether Frigate media directory is already a mountpoint
+      ansible.builtin.command:
+        argv:
+          - mountpoint
+          - -q
+          - "{{ frigate_storage_root }}/media"
+      register: docker_frigate_media_mountpoint
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    - name: Read backing device of mounted Frigate media directory
+      ansible.builtin.command:
+        argv:
+          - findmnt
+          - -n
+          - -o
+          - SOURCE
+          - "{{ frigate_storage_root }}/media"
+      register: docker_frigate_media_mounted_source
+      check_mode: false
+      changed_when: false
+      when: docker_frigate_media_mountpoint.rc == 0
+
+    - name: Resolve expected Frigate media disk block device
+      ansible.builtin.command:
+        argv:
+          - readlink
+          - -f
+          - "/dev/disk/by-label/{{ frigate_media_disk_label }}"
+      register: docker_frigate_media_expected_device
+      check_mode: false
+      changed_when: false
+      when: docker_frigate_media_mountpoint.rc == 0
+
+    - name: Verify existing mount uses the expected Frigate media disk
+      ansible.builtin.assert:
+        that:
+          - docker_frigate_media_mounted_source.stdout | trim == docker_frigate_media_expected_device.stdout | trim
+        fail_msg: >-
+          {{ frigate_storage_root }}/media is mounted from '{{ docker_frigate_media_mounted_source.stdout | trim }}',
+          expected '{{ docker_frigate_media_expected_device.stdout | trim }}' (LABEL={{ frigate_media_disk_label }}).
+      when: docker_frigate_media_mountpoint.rc == 0
+
+    - name: Check for existing recordings before mounting over media directory
+      ansible.builtin.stat:
+        path: "{{ frigate_storage_root }}/media/recordings"
+      register: docker_frigate_media_existing_recordings
+      when: docker_frigate_media_mountpoint.rc != 0
+
+    - name: Refuse to mount over unmigrated recordings on root filesystem
+      ansible.builtin.assert:
+        that:
+          - not (docker_frigate_media_existing_recordings.stat.exists | default(false))
+        fail_msg: >-
+          {{ frigate_storage_root }}/media is not mounted yet but already contains recordings/.
+          Stop Frigate and migrate existing media to LABEL={{ frigate_media_disk_label }}
+          before mounting over it.
+      when: docker_frigate_media_mountpoint.rc != 0
+
+    - name: Mount Frigate media filesystem
+      ansible.posix.mount:
+        path: "{{ frigate_storage_root }}/media"
+        src: "LABEL={{ frigate_media_disk_label }}"
+        fstype: ext4
+        opts: defaults,noatime
+        passno: "2"
+        state: mounted
+
+    - name: Ensure mounted Frigate media directory permissions
+      ansible.builtin.file:
+        path: "{{ frigate_storage_root }}/media"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"

@@ -1,0 +1,121 @@
+---
+- name: Set system timezone
+  community.general.timezone:
+    name: "{{ server_timezone }}"
+
+- name: Install base packages
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - fail2ban
+      - gnupg
+      - ufw
+      - unattended-upgrades
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Enable unattended upgrades
+  ansible.builtin.template:
+    src: 20auto-upgrades.j2
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Ensure SSH daemon is enabled
+  ansible.builtin.service:
+    name: ssh
+    enabled: true
+    state: started
+
+- name: Harden SSH configuration
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    state: present
+    validate: /usr/sbin/sshd -t -f %s
+  loop:
+    - regexp: "^#?Port\\s+"
+      line: "Port {{ server_ssh_port }}"
+    - regexp: "^#?PermitRootLogin\\s+"
+      line: "PermitRootLogin no"
+    - regexp: "^#?PasswordAuthentication\\s+"
+      line: "PasswordAuthentication no"
+    - regexp: "^#?PubkeyAuthentication\\s+"
+      line: "PubkeyAuthentication yes"
+  notify: Restart ssh
+
+- name: Create deploy user when enabled
+  ansible.builtin.user:
+    name: "{{ bootstrap_deploy_user }}"
+    shell: /bin/bash
+    create_home: true
+    groups: sudo
+    append: true
+    state: present
+  when: bootstrap_manage_deploy_user
+
+- name: Install deploy sudoers drop-in
+  ansible.builtin.template:
+    src: deploy-user-sudoers.j2
+    dest: "/etc/sudoers.d/90-{{ bootstrap_deploy_user }}-nopasswd"
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+  when: bootstrap_manage_deploy_user
+
+- name: Install authorized keys for deploy user
+  ansible.posix.authorized_key:
+    user: "{{ bootstrap_deploy_user }}"
+    key: "{{ item }}"
+    state: present
+  loop: "{{ bootstrap_deploy_authorized_keys }}"
+  when:
+    - bootstrap_manage_deploy_user
+    - bootstrap_deploy_authorized_keys | length > 0
+
+- name: Set UFW default incoming policy
+  community.general.ufw:
+    direction: incoming
+    policy: deny
+  when: not ansible_check_mode
+
+- name: Set UFW default outgoing policy
+  community.general.ufw:
+    direction: outgoing
+    policy: allow
+  when: not ansible_check_mode
+
+- name: Allow required TCP ports through UFW
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop: "{{ base_allowed_tcp_ports }}"
+  when: not ansible_check_mode
+
+- name: Allow required UDP ports through UFW
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: udp
+  loop: "{{ base_allowed_udp_ports }}"
+  when:
+    - not ansible_check_mode
+    - base_allowed_udp_ports | length > 0
+
+- name: Enable UFW
+  community.general.ufw:
+    state: enabled
+  when: not ansible_check_mode
+
+- name: Ensure fail2ban is enabled
+  ansible.builtin.service:
+    name: fail2ban
+    enabled: true
+    state: started
+  when: not ansible_check_mode

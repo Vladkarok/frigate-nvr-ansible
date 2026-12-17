@@ -1,0 +1,8 @@
+[Unit]
+Description=Run Frigate recording watchdog on a schedule
+
+[Timer]
+OnCalendar={{ frigate_watchdog_on_calendar }}
+
+[Install]
+WantedBy=timers.target

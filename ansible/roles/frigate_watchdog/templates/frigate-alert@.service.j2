@@ -1,0 +1,6 @@
+[Unit]
+Description=Send Telegram alert about failed unit %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/frigate-notify "systemd unit %i failed, check journalctl -u %i"

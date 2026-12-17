@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Sample Frigate memory every minute
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

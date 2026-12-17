@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Frigate backup on a schedule
+
+[Timer]
+OnCalendar={{ frigate_backup_on_calendar }}
+Persistent=true
+RandomizedDelaySec=5m
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,15 @@
+---
+# Use Debian's maintained Agent 2 LTS package, without an additional APT repository.
+monitoring_agent_version: "1:7.0.22+dfsg-1~deb13u1"
+monitoring_server: ""
+monitoring_hostname: "{{ inventory_hostname }}"
+monitoring_psk_identity: "{{ monitoring_hostname }}"
+monitoring_psk: "{{ lookup('ansible.builtin.env', 'ZABBIX_AGENT_PSK') }}"
+monitoring_api_url: ""
+monitoring_api_token: "{{ lookup('ansible.builtin.env', 'ZABBIX_API_TOKEN') }}"
+monitoring_metrics_directory: /var/lib/frigate-monitoring
+monitoring_container: frigate
+monitoring_memory_warning_bytes: 4294967296
+monitoring_history: 30d
+monitoring_trends: 365d
+monitoring_recording_fs: /

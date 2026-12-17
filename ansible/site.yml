@@ -1,0 +1,28 @@
+---
+- name: Configure Frigate NVR host
+  hosts: frigate_hosts
+  become: true
+  gather_facts: true
+  pre_tasks:
+    - name: Ensure Ansible remote temp directory exists for become user
+      ansible.builtin.raw: install -d -m 700 /tmp/.ansible-root/tmp
+      changed_when: false
+      tags: always
+
+  roles:
+    - role: base
+      tags: base
+    - role: docker
+      tags: docker
+    - role: frigate
+      when: not ansible_check_mode
+      tags: frigate
+    - role: frigate_backup
+      when: not ansible_check_mode
+      tags: frigate_backup
+    - role: frigate_watchdog
+      when: not ansible_check_mode
+      tags: frigate_watchdog
+    - role: monitoring
+      when: monitoring_enabled | default(false) | bool
+      tags: monitoring

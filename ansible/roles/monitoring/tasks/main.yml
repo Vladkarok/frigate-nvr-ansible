@@ -1,0 +1,123 @@
+---
+- name: Validate monitoring configuration
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution == 'Debian'
+      - ansible_facts.distribution_major_version == '13'
+      - monitoring_server | length > 0
+      - monitoring_api_url | length > 0
+      - monitoring_api_token | length > 0
+      - monitoring_psk is match('^[0-9a-fA-F]{64}$')
+      - monitoring_container is match('^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+    fail_msg: Configure ZABBIX_SERVER, ZABBIX_API_URL, ZABBIX_API_TOKEN, and a 64-hex ZABBIX_AGENT_PSK.
+
+- name: Detect an existing monitoring agent for first-install check mode
+  ansible.builtin.stat:
+    path: /usr/sbin/zabbix_agent2
+  register: monitoring_agent_binary
+
+- name: Install pinned Zabbix Agent 2
+  ansible.builtin.apt:
+    name: "zabbix-agent2={{ monitoring_agent_version }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    policy_rc_d: 101
+  notify: Restart monitoring agent
+
+- name: Pin monitoring agent package against unattended version changes
+  ansible.builtin.copy:
+    dest: /etc/apt/preferences.d/zabbix-agent2
+    content: |
+      Package: zabbix-agent2
+      Pin: version {{ monitoring_agent_version }}
+      Pin-Priority: 1000
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install agent pre-shared key
+  ansible.builtin.copy:
+    content: "{{ monitoring_psk }}\n"
+    dest: /etc/zabbix/agent.psk
+    owner: root
+    group: zabbix
+    mode: "0640"
+  no_log: true
+  when: not ansible_check_mode or monitoring_agent_binary.stat.exists
+  notify: Restart monitoring agent
+
+- name: Render active-only agent configuration
+  ansible.builtin.template:
+    src: zabbix_agent2.conf.j2
+    dest: /etc/zabbix/zabbix_agent2.conf
+    owner: root
+    group: zabbix
+    mode: "0640"
+    validate: /usr/sbin/zabbix_agent2 -T -c %s
+  notify: Restart monitoring agent
+  when: not ansible_check_mode or monitoring_agent_binary.stat.exists
+
+- name: Create monitoring directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: /usr/local/libexec, group: root, mode: "0755"}
+    - {path: "{{ monitoring_metrics_directory }}", group: zabbix, mode: "0750"}
+  when: not ansible_check_mode or monitoring_agent_binary.stat.exists
+
+- name: Install read-only Frigate metrics collector
+  ansible.builtin.copy:
+    src: frigate-metrics.py
+    dest: /usr/local/libexec/frigate-metrics.py
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Collect initial monitoring sample
+  when: not ansible_check_mode or monitoring_agent_binary.stat.exists
+
+- name: Install monitoring systemd units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - frigate-metrics.service
+    - frigate-metrics.timer
+  notify:
+    - Reload monitoring systemd units
+    - Collect initial monitoring sample
+  when: not ansible_check_mode or monitoring_agent_binary.stat.exists
+
+- name: Reconcile Zabbix host and Frigate monitoring objects
+  zabbix_frigate:
+    api_url: "{{ monitoring_api_url }}"
+    api_token: "{{ monitoring_api_token }}"
+    hostname: "{{ monitoring_hostname }}"
+    psk_identity: "{{ monitoring_psk_identity }}"
+    psk: "{{ monitoring_psk }}"
+    metrics_file: "{{ monitoring_metrics_directory }}/metrics.json"
+    warning_bytes: "{{ monitoring_memory_warning_bytes }}"
+    history: "{{ monitoring_history }}"
+    trends: "{{ monitoring_trends }}"
+    recording_fs: "{{ monitoring_recording_fs }}"
+  no_log: true
+
+- name: Apply monitoring handlers
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable monitoring services
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - zabbix-agent2.service
+    - frigate-metrics.timer
+  when: not ansible_check_mode or monitoring_agent_binary.stat.exists

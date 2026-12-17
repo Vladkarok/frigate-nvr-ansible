@@ -1,0 +1,17 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Collect Frigate cgroup memory statistics for Zabbix
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/frigate-metrics.py {{ monitoring_container }} {{ monitoring_metrics_directory }}/metrics.json
+User=root
+Group=zabbix
+UMask=0027
+TimeoutStartSec=25
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths={{ monitoring_metrics_directory }}

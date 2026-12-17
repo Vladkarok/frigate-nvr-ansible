@@ -1,0 +1,65 @@
+name: ci
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-validate:
+    runs-on: ubuntu-latest
+    env:
+      ANSIBLE_FORCE_COLOR: "true"
+      PY_COLORS: "1"
+      TERM: xterm-256color
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install tooling
+        run: pip install -r requirements.txt
+
+      - name: Cache Ansible collections
+        id: cache-collections
+        uses: actions/cache@v4
+        with:
+          path: ~/.ansible/collections
+          key: ansible-collections-${{ hashFiles('ansible/collections/requirements.yml') }}
+
+      - name: Install Ansible collections
+        if: steps.cache-collections.outputs.cache-hit != 'true'
+        run: ansible-galaxy collection install -r ansible/collections/requirements.yml
+
+      - name: Lint YAML
+        run: yamllint .
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Syntax-check Ansible playbook
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/ansible/ansible.cfg
+          FRIGATE_HOSTNAME: frigate.example.invalid
+        run: |
+          ansible-playbook ansible/site.yml \
+            -i ansible/inventories/prod/hosts.yml \
+            --syntax-check \
+            -e ansible_host=127.0.0.1 \
+            -e ansible_user=ci \
+            -e ansible_port=22
+
+      - name: Lint Ansible
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/ansible/ansible.cfg
+        run: ansible-lint ansible

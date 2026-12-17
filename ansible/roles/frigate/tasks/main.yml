@@ -1,0 +1,317 @@
+---
+- name: Validate required Frigate variables
+  ansible.builtin.assert:
+    that:
+      - frigate_hostname != "frigate.example.com"
+    fail_msg: Set FRIGATE_HOSTNAME before running the deploy playbook.
+
+- name: Validate primary camera secret completeness
+  ansible.builtin.assert:
+    that:
+      - >
+        (
+          frigate_camera_1_login | length == 0 and
+          frigate_camera_1_password | length == 0 and
+          frigate_camera_1_address | length == 0
+        ) or (
+          frigate_camera_1_login | length > 0 and
+          frigate_camera_1_password | length > 0 and
+          frigate_camera_1_address | length > 0
+        )
+    fail_msg: Set all of FRIGATE_CAMERA_1_LOGIN, FRIGATE_CAMERA_1_PASSWORD, and FRIGATE_CAMERA_1_ADDRESS together, or leave all three unset.
+
+- name: Validate secondary camera secret completeness
+  ansible.builtin.assert:
+    that:
+      - >
+        (
+          frigate_camera_2_login | length == 0 and
+          frigate_camera_2_password | length == 0 and
+          frigate_camera_2_address | length == 0
+        ) or (
+          frigate_camera_2_login | length > 0 and
+          frigate_camera_2_password | length > 0 and
+          frigate_camera_2_address | length > 0
+        )
+    fail_msg: Set all of FRIGATE_CAMERA_2_LOGIN, FRIGATE_CAMERA_2_PASSWORD, and FRIGATE_CAMERA_2_ADDRESS together, or leave all three unset.
+
+- name: Validate Telegram chat IDs for frigate-notify
+  ansible.builtin.assert:
+    that:
+      - item.chat_id | string | trim is regex('^-?[1-9][0-9]*$')
+    fail_msg: >-
+      Each frigate-notify Telegram profile chat_id must be a non-zero integer
+      (check TELEGRAM_CHAT_ID / FRIGATE_NOTIFY_TELEGRAM_CHAT_ID).
+  loop: "{{ frigate_notify_telegram_profiles }}"
+  loop_control:
+    label: "{{ item.zones | join(',') }}"
+  when: frigate_notify_enabled | default(false)
+
+- name: Verify dedicated Frigate media disk is mounted before deploying Frigate
+  when: frigate_media_disk_label | default('') | length > 0
+  block:
+    - name: Read mounted source for Frigate media directory
+      ansible.builtin.command:
+        argv:
+          - findmnt
+          - -n
+          - -o
+          - SOURCE
+          - "{{ frigate_storage_root }}/media"
+      register: frigate_media_mounted_source
+      changed_when: false
+      failed_when: false
+
+    - name: Resolve expected Frigate media disk device
+      ansible.builtin.command:
+        argv:
+          - readlink
+          - -f
+          - "/dev/disk/by-label/{{ frigate_media_disk_label }}"
+      register: frigate_media_expected_device
+      changed_when: false
+      failed_when: false
+
+    - name: Assert dedicated Frigate media disk is mounted
+      ansible.builtin.assert:
+        that:
+          - frigate_media_mounted_source.rc == 0
+          - frigate_media_expected_device.rc == 0
+          - frigate_media_mounted_source.stdout | trim == frigate_media_expected_device.stdout | trim
+        fail_msg: >-
+          Refusing to deploy Frigate: {{ frigate_storage_root }}/media must be mounted from
+          LABEL={{ frigate_media_disk_label }} (run with tags=docker or full playbook first).
+
+- name: Ensure Frigate image is present for config validation
+  community.docker.docker_image:
+    name: "ghcr.io/blakeblackshear/frigate:{{ frigate_image_tag }}"
+    source: pull
+
+- name: Create isolated configuration validation directory
+  ansible.builtin.tempfile:
+    state: directory
+    prefix: frigate-validation-
+  register: frigate_validation_directory
+
+- name: Validate and deploy Frigate
+  block:
+    - name: Render isolated Frigate configuration
+      ansible.builtin.template:
+        src: config.yml.j2
+        dest: "{{ frigate_validation_directory.path }}/config.yml"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Validate isolated Frigate configuration
+      ansible.builtin.command:
+        argv:
+          - docker
+          - run
+          - --rm
+          - -v
+          - "{{ frigate_validation_directory.path }}:/config"
+          - --entrypoint
+          - python3
+          - "ghcr.io/blakeblackshear/frigate:{{ frigate_image_tag }}"
+          - -u
+          - -m
+          - frigate
+          - --validate-config
+      changed_when: false
+      no_log: true
+
+    - name: Read running Frigate image
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - frigate
+          - --format
+          - "{% raw %}{{.Config.Image}}{% endraw %}"
+      register: frigate_existing_image
+      changed_when: false
+      failed_when: false
+
+    - name: Read recording watchdog timer state
+      ansible.builtin.systemd_service:
+        name: frigate-watchdog.timer
+      register: frigate_watchdog_timer_state
+      changed_when: false
+      failed_when: false
+
+    - name: Back up state before changing Frigate image
+      when:
+        - frigate_existing_image.rc == 0
+        - frigate_existing_image.stdout != 'ghcr.io/blakeblackshear/frigate:' ~ frigate_image_tag
+      block:
+        - name: Pause recording watchdog during upgrade
+          ansible.builtin.systemd_service:
+            name: frigate-watchdog.timer
+            state: stopped
+          when: frigate_watchdog_timer_state.status.ActiveState | default('inactive') == 'active'
+
+        - name: Stop Frigate gracefully before database backup
+          ansible.builtin.command: docker stop --timeout 120 frigate
+          changed_when: true
+
+        - name: Create private upgrade backup directory
+          ansible.builtin.file:
+            path: "{{ frigate_storage_root }}/upgrade-backups/{{ ansible_facts.date_time.iso8601_basic_short }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+
+        - name: Back up stopped database and complete configuration
+          ansible.builtin.command:
+            argv:
+              - cp
+              - -a
+              - "{{ frigate_storage_root }}/config"
+              - "{{ frigate_storage_root }}/upgrade-backups/{{ ansible_facts.date_time.iso8601_basic_short }}/config"
+          changed_when: true
+
+        - name: Back up previous Compose file
+          ansible.builtin.copy:
+            src: "{{ frigate_compose_project_dir }}/docker-compose.yml"
+            dest: "{{ frigate_storage_root }}/upgrade-backups/{{ ansible_facts.date_time.iso8601_basic_short }}/docker-compose.yml"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0600"
+
+    - name: Install validated and migrated Frigate configuration
+      ansible.builtin.copy:
+        src: "{{ frigate_validation_directory.path }}/config.yml"
+        dest: "{{ frigate_storage_root }}/config/config.yml"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      register: frigate_config_file
+      no_log: true
+
+    - name: Render internal Mosquitto configuration
+      ansible.builtin.template:
+        src: mosquitto.conf.j2
+        dest: "{{ frigate_compose_project_dir }}/mosquitto.conf"
+        owner: root
+        group: root
+        mode: "0644"
+      register: frigate_mosquitto_config
+      when: frigate_mqtt_enabled | default(false)
+
+    - name: Render frigate-notify sidecar configuration
+      ansible.builtin.template:
+        src: frigate-notify.yml.j2
+        dest: "{{ frigate_compose_project_dir }}/frigate-notify.yml"
+        owner: root
+        group: root
+        mode: "0600"
+      register: frigate_notify_config
+      no_log: true
+      when: frigate_notify_enabled | default(false)
+
+    - name: Remove frigate-notify sidecar configuration when disabled
+      ansible.builtin.file:
+        path: "{{ frigate_compose_project_dir }}/frigate-notify.yml"
+        state: absent
+      when: not (frigate_notify_enabled | default(false))
+
+    - name: Remove legacy frigate-notify env file
+      ansible.builtin.file:
+        path: "{{ frigate_compose_project_dir }}/frigate-notify.env"
+        state: absent
+
+    - name: Render Frigate Docker Compose file
+      ansible.builtin.template:
+        src: docker-compose.yml.j2
+        dest: "{{ frigate_compose_project_dir }}/docker-compose.yml"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Launch Frigate stack
+      community.docker.docker_compose_v2:
+        project_src: "{{ frigate_compose_project_dir }}"
+        pull: missing
+        remove_orphans: true
+        state: present
+      register: frigate_stack
+
+    - name: Restart Mosquitto after config-only changes
+      ansible.builtin.command: docker restart mosquitto
+      changed_when: true
+      when:
+        - frigate_mqtt_enabled | default(false)
+        - frigate_mosquitto_config.changed | default(false)
+
+    - name: Check whether Frigate config is newer than running container
+      ansible.builtin.shell: |
+        set -euo pipefail
+        started_raw=$(docker inspect -f '{% raw %}{{.State.StartedAt}}{% endraw %}' frigate 2>/dev/null || true)
+        cfg_path="{{ frigate_storage_root }}/config/config.yml"
+        if [[ -z "$started_raw" || "$started_raw" == "0001-01-01T00:00:00Z" || ! -f "$cfg_path" ]]; then
+          echo 0
+          exit 0
+        fi
+        started_ns=$(date -d "$started_raw" +%s%N)
+        cfg_ns=$(date -r "$cfg_path" +%s%N)
+        echo $(( cfg_ns > started_ns ? 1 : 0 ))
+      args:
+        executable: /bin/bash
+      register: frigate_needs_restart
+      changed_when: false
+      check_mode: false
+
+    - name: Restart Frigate when config is newer than running container
+      ansible.builtin.command: docker restart --timeout 120 frigate
+      changed_when: true
+      when: (frigate_needs_restart.stdout | default('0') | trim) == '1'
+
+    - name: Wait for Frigate health check
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - frigate
+          - --format
+          - "{% raw %}{{.State.Health.Status}}{% endraw %}"
+      register: frigate_health
+      changed_when: false
+      until: frigate_health.stdout == 'healthy'
+      retries: 60
+      delay: 3
+
+    - name: Restart frigate-notify after config changes
+      ansible.builtin.command: docker restart frigate-notify
+      changed_when: true
+      when:
+        - frigate_notify_enabled | default(false)
+        - frigate_notify_config.changed | default(false)
+
+  always:
+    - name: Restore recording watchdog timer
+      ansible.builtin.systemd_service:
+        name: frigate-watchdog.timer
+        state: started
+      when:
+        - frigate_watchdog_timer_state is defined
+        - frigate_watchdog_timer_state.status.ActiveState | default('inactive') == 'active'
+
+    - name: Remove isolated validation files
+      ansible.builtin.file:
+        path: "{{ frigate_validation_directory.path }}"
+        state: absent
+
+- name: Report deployed Frigate image
+  ansible.builtin.command:
+    argv:
+      - docker
+      - inspect
+      - frigate
+      - --format
+      - "{% raw %}{{.Config.Image}}{% endraw %}"
+  changed_when: false

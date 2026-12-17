@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+# Frigate health watchdog, run every minute by frigate-watchdog.timer.
+#
+# Checks, in order:
+#   1. Flush any queued Telegram notifications (see frigate-notify).
+#   2. Disk usage on root and media volumes (notify-only, with hysteresis).
+#   3. Recording segments discarded for lacking a video stream: if a camera
+#      recording consumer gets stuck discarding segments and never recovers on
+#      its own, restart once when the camera is confirmed online/streaming.
+#      State machine: ok -> restarted -> escalated; if the problem persists
+#      after a restart it alerts for manual attention instead of restart-looping.
+#      A clean window sends a recovery message and resets to ok.
+#   4. Cameras that are unreachable (frame-read failures): notify-only, since
+#      a container restart does not help when the camera itself is down.
+#   5. Recording segment health (staleness, missing video, PTS blowup, or
+#      truncated audio tracks that freeze browser HLS playback): notify-only
+#      with hysteresis.
+#   6. Optional dead-man ping so an external service alerts if this watchdog
+#      or the whole host stops running.
+set -euo pipefail
+
+container="frigate"
+notify="/usr/local/bin/frigate-notify"
+segment_check="/usr/local/bin/frigate-segment-check"
+state_dir="{{ frigate_watchdog_state_dir }}"
+media_mount_path="{{ frigate_storage_root }}/media"
+media_disk_label="{{ frigate_media_disk_label | default('') }}"
+recordings_root="{{ frigate_storage_root }}/media/recordings"
+discard_pattern="Invalid or missing video stream in segment"
+offline_pattern="Unable to read frames from ffmpeg process"
+window_seconds="{{ frigate_watchdog_window_seconds }}"
+discard_threshold="{{ frigate_watchdog_discard_threshold }}"
+min_uptime_seconds="{{ frigate_watchdog_min_uptime_seconds }}"
+offline_threshold="{{ frigate_watchdog_offline_threshold }}"
+disk_paths=({% for p in frigate_watchdog_disk_paths %}"{{ p }}"{% if not loop.last %} {% endif %}{% endfor %})
+direct_record_cameras=({% for c in frigate_cameras %}{% if c.record_from_camera | default(false) %}"{{ c.name }}" {% endif %}{% endfor %})
+disk_threshold_percent="{{ frigate_watchdog_disk_threshold_percent }}"
+segment_max_age="{{ frigate_watchdog_segment_max_age_seconds }}"
+segment_max_duration="{{ frigate_watchdog_segment_max_duration_seconds }}"
+segment_min_video_duration="{{ frigate_watchdog_segment_min_video_duration_seconds }}"
+segment_min_audio_duration="{{ frigate_watchdog_segment_min_audio_duration_seconds }}"
+segment_max_av_offset="{{ frigate_watchdog_segment_max_av_offset_seconds }}"
+segment_bad_threshold="{{ frigate_watchdog_segment_bad_threshold }}"
+healthcheck_url="{{ frigate_watchdog_healthcheck_url }}"
+max_restarts_per_day="{{ frigate_watchdog_max_restarts_per_day }}"
+
+status_file="${state_dir}/recording_status"
+restart_log="${state_dir}/restarts"
+logs=""
+recent_logs=""
+since_seconds=0
+healthcheck_ok=1
+
+finish() {
+  if [ -n "${healthcheck_url}" ] && [ "${healthcheck_ok}" -eq 1 ]; then
+    curl -fsS -m 10 --retry 2 -o /dev/null -K - <<EOF \
+      || echo "frigate-watchdog: dead-man ping failed"
+url = "${healthcheck_url}"
+EOF
+  fi
+  exit 0
+}
+
+read_status() { cat "${status_file}" 2>/dev/null || echo ok; }
+write_status() { echo "$1" > "${status_file}"; }
+
+video_packets() {
+  docker exec "${container}" curl -s --max-time 8 \
+    "http://127.0.0.1:1984/api/streams?src=$1" 2>/dev/null | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+print(sum(r.get("packets", 0)
+          for p in d.get("producers", [])
+          for r in p.get("receivers", [])
+          if r.get("codec", {}).get("codec_type") == "video"))
+'
+}
+
+is_direct_record_camera() {
+  local cam
+  for cam in ${direct_record_cameras[@]+"${direct_record_cameras[@]}"}; do
+    [ "${cam}" = "$1" ] && return 0
+  done
+  return 1
+}
+
+camera_detect_flowing() {
+  docker exec "${container}" curl -sf --max-time 8 \
+    "http://127.0.0.1:5000/api/stats" 2>/dev/null | python3 -c '
+import sys, json
+cam = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+fps = (d.get("cameras") or {}).get(cam, {}).get("camera_fps", 0)
+sys.exit(0 if float(fps or 0) > 0 else 1)
+' "$1"
+}
+
+# A restart only helps when the camera itself is currently delivering video --
+# otherwise it interrupts healthy cameras for nothing. Select the liveness gate
+# deterministically by record_from_camera so a stalled live viewer on go2rtc
+# never breaks the gate for a direct-recorded camera.
+camera_video_flowing() {
+  if is_direct_record_camera "$1"; then
+    camera_detect_flowing "$1"
+    return $?
+  fi
+  local before after
+  before="$(video_packets "$1")" || return 1
+  sleep 3
+  after="$(video_packets "$1")" || return 1
+  [ -n "${before}" ] && [ -n "${after}" ] && [ "${after}" -gt "${before}" ]
+}
+
+restarts_last_24h() {
+  local cutoff=$(($(date +%s) - 86400))
+  [ -f "${restart_log}" ] || { echo 0; return; }
+  awk -v c="${cutoff}" '$1 >= c' "${restart_log}" > "${restart_log}.tmp"
+  mv -f "${restart_log}.tmp" "${restart_log}"
+  wc -l < "${restart_log}"
+}
+
+record_restart() { date +%s >> "${restart_log}"; }
+
+check_disk() {
+  local path slug pct flag mount_flag mounted_src expected_dev
+  if [ -n "${media_disk_label}" ]; then
+    mount_flag="${state_dir}/media_mount_alert"
+    mounted_src="$(findmnt -n -o SOURCE "${media_mount_path}" 2>/dev/null || true)"
+    expected_dev="$(readlink -f "/dev/disk/by-label/${media_disk_label}" 2>/dev/null || true)"
+    if [ -z "${mounted_src}" ] || [ -z "${expected_dev}" ] || [ "${mounted_src}" != "${expected_dev}" ]; then
+      healthcheck_ok=0
+      if [ ! -f "${mount_flag}" ]; then
+        "${notify}" "Frigate media mount mismatch on ${media_mount_path}: mounted='${mounted_src:-none}', expected='${expected_dev:-missing}' (LABEL=${media_disk_label})"
+        touch "${mount_flag}"
+      fi
+    elif [ -f "${mount_flag}" ]; then
+      "${notify}" "Frigate media mount on ${media_mount_path} recovered (${mounted_src})"
+      rm -f "${mount_flag}"
+    fi
+  fi
+
+  for path in "${disk_paths[@]}"; do
+    slug="$(echo "${path}" | sed 's#^/$#root#; s#[^A-Za-z0-9_-]#_#g; s#^_##')"
+    flag="${state_dir}/disk_alert_${slug}"
+    pct="$(df --output=pcent "${path}" 2>/dev/null | tail -1 | tr -dc '0-9' || true)"
+    if [ -z "${pct}" ]; then
+      echo "frigate-watchdog: unable to read disk usage for ${path}" >&2
+      continue
+    fi
+    if [ "${pct}" -ge "${disk_threshold_percent}" ] && [ ! -f "${flag}" ]; then
+      "${notify}" "disk usage on ${path} is at ${pct}% (threshold ${disk_threshold_percent}%)"
+      touch "${flag}"
+    elif [ "${pct}" -lt "$((disk_threshold_percent - 5))" ] && [ -f "${flag}" ]; then
+      "${notify}" "disk usage on ${path} is back to ${pct}%"
+      rm -f "${flag}"
+    fi
+  done
+}
+
+check_recordings() {
+  local total_count cam_count cam primary_count=0 primary_cam="" recent_cam_count cameras status restarts
+  total_count="$(grep -cF "${discard_pattern}" <<<"${logs}" || true)"
+  cameras="$(grep -F "${discard_pattern}" <<<"${logs}" | grep -oP 'segment /tmp/cache/\K[^@]+' | sort -u | paste -sd, - || true)"
+  status="$(read_status)"
+
+  # Pick the highest-discard camera that STILL had discards in the last 60s so
+  # a recovered camera's stale burst cannot mask another camera's ongoing stall.
+  while read -r cam_count cam; do
+    [[ "${cam_count}" =~ ^[0-9]+$ ]] || continue
+    [ -n "${cam}" ] || continue
+    [ "${cam_count}" -ge "${discard_threshold}" ] || break
+    recent_cam_count="$(grep -F "${discard_pattern}" <<<"${recent_logs}" | grep -cF "/tmp/cache/${cam}@" || true)"
+    if [ "${recent_cam_count}" -gt 0 ]; then
+      primary_count="${cam_count}"
+      primary_cam="${cam}"
+      break
+    fi
+  done <<<"$(grep -F "${discard_pattern}" <<<"${logs}" | grep -oP 'segment /tmp/cache/\K[^@]+' | sort | uniq -c | sort -rn || true)"
+
+  if [ "${primary_count}" -ge "${discard_threshold}" ] && [ -n "${primary_cam}" ]; then
+
+    case "${status}" in
+      ok | blocked)
+        if ! camera_video_flowing "${primary_cam}"; then
+          if [ "${status}" = "ok" ]; then
+            "${notify}" "Frigate discarded ${primary_count} segments on ${primary_cam} (all affected: ${cameras:-unknown}) and ${primary_cam} is not delivering video right now, so a restart would not help. NOT restarting (will recheck if video returns)"
+            write_status blocked
+          fi
+          return
+        fi
+        restarts="$(restarts_last_24h)"
+        if [ "${restarts}" -ge "${max_restarts_per_day}" ]; then
+          if [ "${status}" = "ok" ]; then
+            "${notify}" "Frigate discarded ${primary_count} segments on ${primary_cam} (all affected: ${cameras:-unknown}) but the restart budget is spent (${restarts}/${max_restarts_per_day} in 24h); NOT restarting, manual attention needed"
+            write_status blocked
+          fi
+          return
+        fi
+        "${notify}" "Frigate discarded ${primary_count} recording segments without video on ${primary_cam} in the last ${since_seconds}s (all affected: ${cameras:-unknown}); restarting the container (restart $((restarts + 1))/${max_restarts_per_day} in 24h)"
+        record_restart
+        write_status restarted
+        docker restart "${container}"
+        ;;
+      restarted)
+        "${notify}" "Frigate is STILL discarding recording segments on ${primary_cam} after a restart (all affected: ${cameras:-unknown}); not restarting again, manual attention needed"
+        write_status escalated
+        ;;
+      escalated) ;;
+    esac
+  elif [ "${total_count}" -eq 0 ] && [ "${status}" != "ok" ]; then
+    "${notify}" "Frigate recordings recovered; segments are being stored again"
+    write_status ok
+  fi
+}
+
+check_cameras_offline() {
+  local cam count flag
+  while read -r cam; do
+    [ -n "${cam}" ] || continue
+    count="$(grep -c "frigate\.video.*ERROR.*: ${cam}: ${offline_pattern}" <<<"${logs}" || true)"
+    flag="${state_dir}/offline_${cam}"
+    if [ "${count}" -ge "${offline_threshold}" ] && [ ! -f "${flag}" ]; then
+      "${notify}" "camera ${cam} appears offline (${count} frame-read failures in the last ${since_seconds}s); a container restart will not help, check the camera"
+      touch "${flag}"
+    fi
+  done <<<"$(grep -oP "frigate\.video\s+ERROR\s+: \K[A-Za-z0-9_-]+(?=: ${offline_pattern})" <<<"${logs}" | sort -u || true)"
+
+  for flag in "${state_dir}"/offline_*; do
+    [ -e "${flag}" ] || continue
+    cam="${flag##*/offline_}"
+    count="$(grep -c "frigate\.video.*ERROR.*: ${cam}: ${offline_pattern}" <<<"${logs}" || true)"
+    if [ "${count}" -eq 0 ]; then
+      "${notify}" "camera ${cam} is back online"
+      rm -f "${flag}"
+    fi
+  done
+}
+
+check_segment_health() {
+  local output cam status reason count_file alert_file count seen_cams=" " flag
+  local helper_fail_file="${state_dir}/segment_helper_fail"
+  local helper_alert_file="${state_dir}/segment_helper_alert"
+  local helper_fails
+  if ! output="$("${segment_check}" \
+    --container "${container}" \
+    --recordings-root "${recordings_root}" \
+    --max-age "${segment_max_age}" \
+    --max-duration "${segment_max_duration}" \
+    --min-video-duration "${segment_min_video_duration}" \
+    --min-audio-duration "${segment_min_audio_duration}" \
+    --max-av-offset "${segment_max_av_offset}")"; then
+    echo "frigate-watchdog: segment health check failed" >&2
+    healthcheck_ok=0
+    helper_fails="$(cat "${helper_fail_file}" 2>/dev/null || echo 0)"
+    [[ "${helper_fails}" =~ ^[0-9]+$ ]] || helper_fails=0
+    helper_fails=$((helper_fails + 1))
+    echo "${helper_fails}" > "${helper_fail_file}"
+    if [ "${helper_fails}" -ge "${segment_bad_threshold}" ] && [ ! -f "${helper_alert_file}" ]; then
+      "${notify}" "Frigate segment-health watchdog check failed ${helper_fails} times in a row; recording integrity is unverified"
+      touch "${helper_alert_file}"
+    fi
+    return 0
+  fi
+
+  rm -f "${helper_fail_file}"
+  if [ -f "${helper_alert_file}" ]; then
+    "${notify}" "Frigate segment-health watchdog check recovered"
+    rm -f "${helper_alert_file}"
+  fi
+
+  while IFS=$'\t' read -r cam status reason; do
+    [ -n "${cam}" ] || continue
+    seen_cams="${seen_cams}${cam} "
+    count_file="${state_dir}/segment_bad_${cam}"
+    alert_file="${state_dir}/segment_alert_${cam}"
+    case "${status}" in
+      bad)
+        count="$(cat "${count_file}" 2>/dev/null || echo 0)"
+        [[ "${count}" =~ ^[0-9]+$ ]] || count=0
+        count=$((count + 1))
+        echo "${count}" > "${count_file}"
+        if [ "${count}" -ge "${segment_bad_threshold}" ] && [ ! -f "${alert_file}" ]; then
+          "${notify}" "Frigate recording segment problem on ${cam} (${count} consecutive checks): ${reason}"
+          touch "${alert_file}"
+        fi
+        ;;
+      ok)
+        rm -f "${count_file}"
+        if [ -f "${alert_file}" ]; then
+          "${notify}" "Frigate recording segments on ${cam} recovered (${reason})"
+          rm -f "${alert_file}"
+        fi
+        ;;
+      offline)
+        # Camera is offline (handled by check_cameras_offline); avoid false
+        # segment alerts during planned camera or network outages.
+        rm -f "${count_file}"
+        ;;
+    esac
+  done <<<"${output}"
+
+  # Clean up stale state files for cameras removed from config.
+  for flag in "${state_dir}"/segment_bad_* "${state_dir}"/segment_alert_*; do
+    [ -e "${flag}" ] || continue
+    cam="${flag##*/segment_bad_}"
+    cam="${cam##*/segment_alert_}"
+    if [[ "${seen_cams}" != *" ${cam} "* ]]; then
+      rm -f "${flag}"
+    fi
+  done
+}
+
+"${notify}" --flush || true
+check_disk
+
+started_at="$(docker inspect -f '{% raw %}{{.State.StartedAt}}{% endraw %}' "${container}" 2>/dev/null)" || { healthcheck_ok=0; finish; }
+running="$(docker inspect -f '{% raw %}{{.State.Running}}{% endraw %}' "${container}" 2>/dev/null || echo false)"
+if [ "${running}" != "true" ]; then
+  healthcheck_ok=0
+  finish
+fi
+
+uptime_seconds=$(($(date +%s) - $(date -d "${started_at}" +%s)))
+# docker logs keeps output from before a restart, so never look past the last
+# container start; skip log-based checks entirely until Frigate has settled.
+[ "${uptime_seconds}" -ge "${min_uptime_seconds}" ] || finish
+since_seconds=$((uptime_seconds < window_seconds ? uptime_seconds : window_seconds))
+logs="$(docker logs --since "${since_seconds}s" "${container}" 2>&1)"
+recent_since=$((since_seconds < 60 ? since_seconds : 60))
+recent_logs="$(docker logs --since "${recent_since}s" "${container}" 2>&1)"
+
+check_recordings
+check_cameras_offline
+check_segment_health
+finish

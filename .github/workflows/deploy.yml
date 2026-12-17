@@ -1,0 +1,130 @@
+name: deploy
+
+"on":
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to deploy
+        required: false
+        default: main
+      limit:
+        description: Inventory limit
+        required: false
+        default: frigate-nvr
+      check_only:
+        description: Run in Ansible check mode
+        type: boolean
+        required: false
+        default: false
+      tags:
+        description: Comma-separated Ansible tags, e.g. monitoring (empty = full run)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      ANSIBLE_FORCE_COLOR: "true"
+      PY_COLORS: "1"
+      TERM: xterm-256color
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install tooling
+        run: pip install -r requirements.txt
+
+      - name: Cache Ansible collections
+        id: cache-collections
+        uses: actions/cache@v4
+        with:
+          path: ~/.ansible/collections
+          key: ansible-collections-${{ hashFiles('ansible/collections/requirements.yml') }}
+
+      - name: Install Ansible collections
+        if: steps.cache-collections.outputs.cache-hit != 'true'
+        run: ansible-galaxy collection install -r ansible/collections/requirements.yml
+
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Deploy with Ansible
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/ansible/ansible.cfg
+          ANSIBLE_HOST_KEY_CHECKING: "True"
+          DEPLOY_CHECK_ONLY: ${{ inputs.check_only }}
+          DEPLOY_LIMIT: ${{ inputs.limit }}
+          DEPLOY_TAGS: ${{ inputs.tags }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          FRIGATE_CAMERA_1_ADDRESS: ${{ secrets.FRIGATE_CAMERA_1_ADDRESS }}
+          FRIGATE_CAMERA_1_LOGIN: ${{ secrets.FRIGATE_CAMERA_1_LOGIN }}
+          FRIGATE_CAMERA_1_PASSWORD: ${{ secrets.FRIGATE_CAMERA_1_PASSWORD }}
+          FRIGATE_CAMERA_2_ADDRESS: ${{ secrets.FRIGATE_CAMERA_2_ADDRESS }}
+          FRIGATE_CAMERA_2_LOGIN: ${{ secrets.FRIGATE_CAMERA_2_LOGIN }}
+          FRIGATE_CAMERA_2_PASSWORD: ${{ secrets.FRIGATE_CAMERA_2_PASSWORD }}
+          FRIGATE_HOSTNAME: ${{ secrets.FRIGATE_HOSTNAME }}
+          FRIGATE_NOTIFICATIONS_EMAIL: ${{ vars.FRIGATE_NOTIFICATIONS_EMAIL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FRIGATE_NOTIFY_TELEGRAM_CHAT_ID: ${{ secrets.FRIGATE_NOTIFY_TELEGRAM_CHAT_ID }}
+          FRIGATE_WATCHDOG_HEALTHCHECK_URL: ${{ secrets.FRIGATE_WATCHDOG_HEALTHCHECK_URL }}
+          ZABBIX_SERVER: ${{ vars.ZABBIX_SERVER }}
+          ZABBIX_API_URL: ${{ vars.ZABBIX_API_URL }}
+          ZABBIX_API_TOKEN: ${{ secrets.ZABBIX_API_TOKEN }}
+          ZABBIX_AGENT_PSK: ${{ secrets.ZABBIX_AGENT_PSK }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DEPLOY_LIMIT" =~ ^[A-Za-z0-9_.,-]+$ ]]; then
+            echo "Invalid limit input" >&2
+            exit 1
+          fi
+          if [[ -n "$DEPLOY_TAGS" && ! "$DEPLOY_TAGS" =~ ^[A-Za-z0-9_,-]+$ ]]; then
+            echo "Invalid tags input" >&2
+            exit 1
+          fi
+
+          extra_args=()
+          if [ "$DEPLOY_CHECK_ONLY" = "true" ]; then
+            extra_args+=(--check --diff)
+          fi
+          if [ -n "$DEPLOY_TAGS" ]; then
+            extra_args+=(--tags "$DEPLOY_TAGS")
+          fi
+
+          ansible-playbook ansible/site.yml \
+            -i ansible/inventories/prod/hosts.yml \
+            --limit "$DEPLOY_LIMIT" \
+            -e "ansible_host=$SSH_HOST" \
+            -e "ansible_user=$SSH_USER" \
+            -e "ansible_port=${SSH_PORT:-22}" \
+            "${extra_args[@]}"

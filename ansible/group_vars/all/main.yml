@@ -1,0 +1,450 @@
+---
+server_timezone: UTC
+server_ssh_port: "{{ ansible_port | default(22) | int }}"
+monitoring_server: "{{ lookup('ansible.builtin.env', 'ZABBIX_SERVER') | default('', true) }}"
+monitoring_api_url: "{{ lookup('ansible.builtin.env', 'ZABBIX_API_URL') | default('', true) }}"
+monitoring_api_token: "{{ lookup('ansible.builtin.env', 'ZABBIX_API_TOKEN') | default('', true) }}"
+monitoring_psk: "{{ lookup('ansible.builtin.env', 'ZABBIX_AGENT_PSK') | default('', true) }}"
+monitoring_enabled: >-
+  {{
+    (monitoring_server | length > 0) or
+    (monitoring_api_url | length > 0) or
+    (monitoring_api_token | length > 0) or
+    (monitoring_psk | length > 0)
+  }}
+monitoring_agent_version: "1:7.0.22+dfsg-1~deb13u1"
+monitoring_recording_fs: "{{ (frigate_storage_root ~ '/media') if (frigate_media_disk_label | length > 0) else '/' }}"
+base_allowed_tcp_ports:
+  - "{{ server_ssh_port }}"
+  - 8555
+base_allowed_udp_ports:
+  - 8555
+
+bootstrap_manage_deploy_user: false
+bootstrap_deploy_user: deploy
+bootstrap_deploy_authorized_keys: []
+
+docker_log_max_size: 10m
+docker_log_max_file: "3"
+docker_compose_plugin_version: 2.40.3-1~debian.13~trixie
+
+frigate_hostname: "{{ lookup('ansible.builtin.env', 'FRIGATE_HOSTNAME') | default('frigate.example.com', true) }}"
+# Bind Frigate's authenticated UI port to localhost by default so plain HTTP
+# is never exposed directly when TLS is terminated by a reverse proxy. Set to a
+# LAN/VPN IP if your reverse proxy runs on another host, or enable frigate_tls_enabled.
+frigate_bind_address: 127.0.0.1
+frigate_tls_enabled: false
+frigate_internal_https_port: 8971
+frigate_image_tag: 0.18.4
+frigate_storage_root: /srv/frigate
+# Optional dedicated ext4 disk label (e.g. "frigate-media") mounted at
+# /srv/frigate/media so rolling NVR video stays off the OS disk and out of VM
+# backups. Leave empty to store media on the root filesystem.
+frigate_media_disk_label: ""
+frigate_compose_project_dir: /opt/frigate
+frigate_docker_network: frigate_net
+frigate_tmp_cache_size_bytes: 1073741824
+frigate_timezone: "{{ server_timezone }}"
+# Internal-only MQTT broker (no host ports) used to push real-time Frigate
+# zone-entry events to the frigate-notify sidecar without polling races.
+frigate_mqtt_enabled: true
+frigate_mqtt_host: mosquitto
+frigate_mqtt_port: 1883
+frigate_mosquitto_image_tag: 2.0.22
+# Sidecar (0x2142/frigate-notify) for Telegram parking notifications with
+# annotated snapshots. Reuses the watchdog Telegram bot secrets; disabled when
+# either secret is absent.
+frigate_notify_image_tag: v0.5.4
+frigate_notify_telegram_bot_token: "{{ lookup('ansible.builtin.env', 'TELEGRAM_BOT_TOKEN') | default('', true) }}"
+frigate_notify_telegram_default_chat_id: "{{ lookup('ansible.builtin.env', 'TELEGRAM_CHAT_ID') | default('', true) }}"
+frigate_notify_telegram_parking_chat_id: "{{ lookup('ansible.builtin.env', 'FRIGATE_NOTIFY_TELEGRAM_CHAT_ID') | default('', true) }}"
+frigate_notify_telegram_chat_id: >-
+  {{
+    frigate_notify_telegram_parking_chat_id
+    | default(frigate_notify_telegram_default_chat_id, true)
+    | default('', true)
+  }}
+# Route right-bay parking alerts to the dedicated parking group when
+# configured, and keep left-bay alerts in the general Telegram chat.
+frigate_notify_telegram_profiles: >-
+  {{
+    [
+      {'chat_id': frigate_notify_telegram_parking_chat_id, 'zones': ['parking_right']},
+      {'chat_id': frigate_notify_telegram_default_chat_id, 'zones': ['parking_left']}
+    ]
+    if (
+      frigate_notify_telegram_parking_chat_id | length > 0 and
+      frigate_notify_telegram_default_chat_id | length > 0 and
+      frigate_notify_telegram_parking_chat_id != frigate_notify_telegram_default_chat_id
+    )
+    else (
+      [{'chat_id': frigate_notify_telegram_chat_id, 'zones': frigate_notify_allow_zones}]
+      if frigate_notify_telegram_chat_id | length > 0
+      else []
+    )
+  }}
+frigate_notify_enabled: >-
+  {{
+    frigate_mqtt_enabled | bool and
+    frigate_notify_telegram_bot_token | length > 0 and
+    frigate_notify_telegram_profiles | length > 0
+  }}
+frigate_notify_exclude_cameras:
+  - indoor_cam
+frigate_notify_allow_zones:
+  - parking_left
+  - parking_right
+frigate_notify_allow_labels:
+  - car
+frigate_notify_min_score: 70
+frigate_webrtc_port: 8555
+frigate_webrtc_candidates:
+  - "{{ frigate_hostname }}:{{ frigate_webrtc_port }}"
+  - "stun:{{ frigate_webrtc_port }}"
+# RTSP input template for cameras whose raw RTSP SDP lacks valid HEVC
+# VPS/SPS/PPS headers (go2rtc otherwise emits a fallback 2560x1440 L5.1 hvcC
+# init box that browsers reject). Deliberately omits -fflags nobuffer and sets
+# -fpsprobesize 0 so ffmpeg replays the first IDR keyframe read during probing
+# instead of discarding it and waiting a second 4s GOP (drops cold start from
+# 5-8s to ~1.4s). analyzeduration=5s covers a 4s GOP on mid-GOP sub joins;
+# -use_wallclock_as_timestamps 1 aligns cameras with large A/V RTP clock offsets.
+frigate_go2rtc_ffmpeg_templates:
+  rtsp_fast: >-
+    -flags low_delay -fpsprobesize 0 -probesize 2000000
+    -analyzeduration 5000000 -timeout 5000000 -rtsp_flags prefer_tcp
+    -use_wallclock_as_timestamps 1 -i {input}
+frigate_detector_name: ov
+frigate_detector_type: openvino
+frigate_detector_device: CPU
+frigate_model_width: 300
+frigate_model_height: 300
+frigate_model_input_tensor: nhwc
+frigate_model_input_pixel_format: bgr
+frigate_model_path: /openvino-model/ssdlite_mobilenet_v2.xml
+frigate_model_labelmap_path: /openvino-model/coco_91cl_bkgr.txt
+frigate_notifications_enabled: true
+frigate_notifications_email: "{{ lookup('ansible.builtin.env', 'FRIGATE_NOTIFICATIONS_EMAIL') | default('alerts@example.com', true) }}"
+frigate_notifications_cooldown: 10
+frigate_classification_custom: {}
+# If you access Frigate over VPN or Tailscale, add those private IPs here as extra candidates.
+# Example:
+#   frigate_webrtc_candidates:
+#     - "{{ frigate_hostname }}:{{ frigate_webrtc_port }}"
+#     - "198.51.100.10:{{ frigate_webrtc_port }}"
+#     - "stun:{{ frigate_webrtc_port }}"
+
+# Primary camera secret-driven defaults. The first camera is enabled only when all
+# three GitHub secrets are present:
+#   FRIGATE_CAMERA_1_LOGIN
+#   FRIGATE_CAMERA_1_PASSWORD
+#   FRIGATE_CAMERA_1_ADDRESS
+frigate_camera_1_name: outdoor_cam
+frigate_camera_1_login: "{{ lookup('ansible.builtin.env', 'FRIGATE_CAMERA_1_LOGIN') | default('', true) }}"
+frigate_camera_1_password: "{{ lookup('ansible.builtin.env', 'FRIGATE_CAMERA_1_PASSWORD') | default('', true) }}"
+frigate_camera_1_address: "{{ lookup('ansible.builtin.env', 'FRIGATE_CAMERA_1_ADDRESS') | default('', true) }}"
+frigate_camera_1_main_channel: "101"
+frigate_camera_1_sub_channel: "102"
+# Example HEVC + AAC 16 kHz mono outdoor camera: recording goes directly from
+# the camera (record_from_camera: true), so go2rtc only serves on-demand live
+# view. Cameras whose raw RTSP SDP omits RFC 7798 HEVC VPS/SPS/PPS cause
+# go2rtc's raw RTSP path to emit a bogus 2560x1440 L5.1 hvcC init box that
+# Chromium MSE immediately rejects; ffmpeg_copy_opus remuxes with
+# #input=rtsp_fast#video=copy#audio=copy so go2rtc gets the real SPS at ~1% CPU.
+frigate_camera_1_audio_mode: ffmpeg_copy_opus
+# Some cameras ship a multi-hour epoch offset between video and audio RTP
+# timestamps, so direct recording needs preset-rtsp-generic's
+# -use_wallclock_as_timestamps 1 to keep AAC aligned. Over remote/VPN links,
+# TCP bursts can deliver frames <1ms apart, making nginx-vod-module advertise
+# FRAME-RATE=4285.714 in HLS master.m3u8 and causing Chromium VAAPI hardware
+# decoders to fail with DECODER_ERROR_NOT_SUPPORTED (status 206).
+# Clamping min inter-frame spacing to 3400 ticks (90kHz = 37.8ms, max 26.47 fps
+# > camera's 25 fps) eliminates burst spikes with zero drift and zero CPU
+# transcoding overhead.
+frigate_camera_1_record_output_args:
+  - -f
+  - segment
+  - -segment_time
+  - "10"
+  - -segment_format
+  - mp4
+  - -reset_timestamps
+  - "1"
+  - -strftime
+  - "1"
+  - -c:v
+  - copy
+  - -bsf:v
+  - >-
+    setts=dts=if(eq(N\,0)\,if(eq(DTS\,NOPTS)\,0\,DTS)\,max(DTS\,PREV_OUTDTS+3400)):pts=if(eq(N\,0)\,if(eq(PTS\,NOPTS)\,0\,PTS)\,max(PTS\,PREV_OUTPTS+3400))
+  - -c:a
+  - copy
+# For cameras behind a remote link or router with scheduled reboots, Frigate's
+# default 10 s retry restarts ffmpeg ~6x/minute during outages. On Frigate <= 0.18
+# every capture restart leaks a config subscriber in the main process until the
+# next config publish (fixed upstream in 0.19, PR #24002). Raising retry_interval
+# to 60 s cuts the churn ~6x.
+frigate_camera_1_ffmpeg_retry_interval: 60
+frigate_camera_1_two_way_talk: true
+# Record straight from the camera instead of via go2rtc. When go2rtc's ffmpeg
+# producer hits EOF on a remote link, Frigate's record consumer can stay
+# attached to the local restream and write 1-frame (0.06ms) audio holes,
+# 4s fragments, and large PTS offsets that freeze browser HLS playback.
+# Trade-off: active live view opens a second main-stream RTSP session only
+# while live view is open.
+frigate_camera_1_record_from_camera: true
+frigate_camera_1_enable_audio_detection: false
+frigate_camera_1_objects_track:
+  - car
+frigate_camera_1_objects_filters:
+  car:
+    min_score: 0.6
+    threshold: 0.72
+# Lightweight OpenVINO detection on camera 1 only (3 fps) for reliable
+# parking-zone alerts without spiking CPU load.
+# max_disappeared=90 (30s at 3 fps) + stationary.interval=60 keep already-parked
+# cars locked to the same event_id through floodlight glare or passing people;
+# skip_motion_threshold=0.45 ignores full-frame floodlight/IR-cut flips.
+frigate_camera_1_detect_enabled: true
+frigate_camera_1_detect_fps: 3
+frigate_camera_1_detect_width: 768
+frigate_camera_1_detect_height: 432
+frigate_camera_1_detect_max_disappeared: 90
+frigate_camera_1_detect_stationary_interval: 60
+frigate_camera_1_motion_lightning_threshold: 0.5
+frigate_camera_1_motion_skip_motion_threshold: 0.45
+frigate_camera_1_snapshots_enabled: true
+frigate_camera_1_snapshots_bounding_box: true
+frigate_camera_1_snapshots_required_zones:
+  - parking_left
+  - parking_right
+frigate_camera_1_snapshots_retain_days: 14
+# Mask bottom-left ticking OSD clock so per-second timestamp updates do not
+# mark quiet segments with motion > 0. Use 0.999 (not 1.000): Frigate 0.18's
+# get_relative_coordinates compares strings lexicographically (`x > "1.0"`), so
+# "1.000" triggers pixel-int parsing and crashes into safe mode.
+frigate_camera_1_motion_masks:
+  timestamp:
+    coordinates: 0.020,0.905,0.315,0.905,0.315,0.999,0.020,0.999
+    friendly_name: Timestamp
+frigate_camera_1_record_enabled: true
+frigate_camera_1_record_continuous_days: 14.0
+frigate_camera_1_record_alert_days: 14.0
+frigate_camera_1_record_detection_days: 14.0
+frigate_camera_1_notifications_enabled: false
+frigate_camera_1_review_alert_labels:
+  - car
+frigate_camera_1_review_alert_required_zones:
+  - parking_left
+  - parking_right
+# Example parking zones (replace coordinates with your camera's scene via the
+# Frigate UI Mask & Zone editor; keep all relative coordinates <= 0.999).
+frigate_camera_1_zones:
+  parking_left:
+    coordinates: 0.100,0.350,0.450,0.350,0.450,0.850,0.100,0.850
+    loitering_time: 15
+    inertia: 3
+    objects:
+      - car
+    friendly_name: Parking left
+  parking_right:
+    coordinates: 0.500,0.350,0.850,0.350,0.850,0.850,0.500,0.850
+    loitering_time: 15
+    inertia: 3
+    objects:
+      - car
+    friendly_name: Parking right
+frigate_camera_1_enabled: >-
+  {{
+    frigate_camera_1_login | length > 0 and
+    frigate_camera_1_password | length > 0 and
+    frigate_camera_1_address | length > 0
+  }}
+
+# Secondary camera secret-driven defaults. The second camera is enabled only when
+# all three GitHub secrets are present:
+#   FRIGATE_CAMERA_2_LOGIN
+#   FRIGATE_CAMERA_2_PASSWORD
+#   FRIGATE_CAMERA_2_ADDRESS
+frigate_camera_2_name: indoor_cam
+frigate_camera_2_login: "{{ lookup('ansible.builtin.env', 'FRIGATE_CAMERA_2_LOGIN') | default('', true) }}"
+frigate_camera_2_password: "{{ lookup('ansible.builtin.env', 'FRIGATE_CAMERA_2_PASSWORD') | default('', true) }}"
+frigate_camera_2_address: "{{ lookup('ansible.builtin.env', 'FRIGATE_CAMERA_2_ADDRESS') | default('', true) }}"
+frigate_camera_2_main_channel: "101"
+frigate_camera_2_sub_channel: "102"
+# Example H.264 + AAC 16 kHz mono indoor camera: recording goes directly from
+# the camera (record_from_camera: true), so go2rtc only serves on-demand live
+# view. Raw RTSP passthrough (aac_opus) starts live MSE in ~0.7s vs ~14s for
+# ffmpeg audio transcoding.
+frigate_camera_2_audio_mode: aac_opus
+frigate_camera_2_record_output_args: null
+# null keeps Frigate's default retry interval (10 s) for this camera.
+frigate_camera_2_ffmpeg_retry_interval: null
+frigate_camera_2_two_way_talk: true
+# Cameras that emit unset/non-monotonic RTP timestamps can yield audio-only
+# segments via the go2rtc restream, so record straight from the camera.
+frigate_camera_2_record_from_camera: true
+frigate_camera_2_enable_audio_detection: false
+frigate_camera_2_objects_track:
+  - person
+frigate_camera_2_objects_filters: {}
+frigate_camera_2_detect_enabled: false
+frigate_camera_2_detect_fps: 7
+frigate_camera_2_detect_width: 768
+frigate_camera_2_detect_height: 432
+frigate_camera_2_snapshots_enabled: false
+frigate_camera_2_snapshots_bounding_box: true
+frigate_camera_2_snapshots_required_zones: []
+frigate_camera_2_snapshots_retain_days: 14
+# Mask bottom-left ticking OSD clock so per-second timestamp updates do not
+# mark quiet segments with motion > 0. Use 0.999 (not 1.000); see camera 1.
+frigate_camera_2_motion_masks:
+  timestamp:
+    coordinates: 0.020,0.905,0.315,0.905,0.315,0.999,0.020,0.999
+    friendly_name: Timestamp
+frigate_camera_2_record_enabled: true
+frigate_camera_2_record_continuous_days: 14.0
+frigate_camera_2_record_alert_days: 14.0
+frigate_camera_2_record_detection_days: 14.0
+frigate_camera_2_notifications_enabled: false
+frigate_camera_2_review_alert_labels: []
+frigate_camera_2_review_alert_required_zones: []
+frigate_camera_2_zones: {}
+frigate_camera_2_enabled: >-
+  {{
+    frigate_camera_2_login | length > 0 and
+    frigate_camera_2_password | length > 0 and
+    frigate_camera_2_address | length > 0
+  }}
+
+# Additional cameras can still be appended from inventory or vault overrides.
+frigate_cameras_extra: []
+frigate_cameras: >-
+  {{
+    (
+      [{
+        'name': frigate_camera_1_name,
+        'main_rtsp_url': (
+          'rtsp://' ~ frigate_camera_1_login ~ ':' ~
+          frigate_camera_1_password ~ '@' ~ frigate_camera_1_address ~
+          '/Streaming/Channels/' ~ frigate_camera_1_main_channel
+        ),
+        'sub_rtsp_url': (
+          'rtsp://' ~ frigate_camera_1_login ~ ':' ~
+          frigate_camera_1_password ~ '@' ~ frigate_camera_1_address ~
+          '/Streaming/Channels/' ~ frigate_camera_1_sub_channel
+        ),
+        'audio_mode': frigate_camera_1_audio_mode,
+        'record_output_args': frigate_camera_1_record_output_args,
+        'ffmpeg_retry_interval': frigate_camera_1_ffmpeg_retry_interval,
+        'two_way_talk': frigate_camera_1_two_way_talk,
+        'record_from_camera': frigate_camera_1_record_from_camera,
+        'enable_audio_detection': frigate_camera_1_enable_audio_detection,
+        'objects_track': frigate_camera_1_objects_track,
+        'objects_filters': frigate_camera_1_objects_filters,
+        'detect_enabled': frigate_camera_1_detect_enabled,
+        'detect_fps': frigate_camera_1_detect_fps,
+        'detect_width': frigate_camera_1_detect_width,
+        'detect_height': frigate_camera_1_detect_height,
+        'detect_max_disappeared': frigate_camera_1_detect_max_disappeared,
+        'detect_stationary_interval': frigate_camera_1_detect_stationary_interval,
+        'motion_lightning_threshold': frigate_camera_1_motion_lightning_threshold,
+        'motion_skip_motion_threshold': frigate_camera_1_motion_skip_motion_threshold,
+        'snapshots_enabled': frigate_camera_1_snapshots_enabled,
+        'snapshots_bounding_box': frigate_camera_1_snapshots_bounding_box,
+        'snapshots_required_zones': frigate_camera_1_snapshots_required_zones,
+        'snapshots_retain_days': frigate_camera_1_snapshots_retain_days,
+        'motion_masks': frigate_camera_1_motion_masks,
+        'record_enabled': frigate_camera_1_record_enabled,
+        'record_continuous_days': frigate_camera_1_record_continuous_days,
+        'record_alert_days': frigate_camera_1_record_alert_days,
+        'record_detection_days': frigate_camera_1_record_detection_days,
+        'notifications_enabled': frigate_camera_1_notifications_enabled,
+        'review_alert_labels': frigate_camera_1_review_alert_labels,
+        'review_alert_required_zones': frigate_camera_1_review_alert_required_zones,
+        'zones': frigate_camera_1_zones
+      }] if frigate_camera_1_enabled else []
+    ) + (
+      [{
+        'name': frigate_camera_2_name,
+        'main_rtsp_url': (
+          'rtsp://' ~ frigate_camera_2_login ~ ':' ~
+          frigate_camera_2_password ~ '@' ~ frigate_camera_2_address ~
+          '/Streaming/Channels/' ~ frigate_camera_2_main_channel
+        ),
+        'sub_rtsp_url': (
+          'rtsp://' ~ frigate_camera_2_login ~ ':' ~
+          frigate_camera_2_password ~ '@' ~ frigate_camera_2_address ~
+          '/Streaming/Channels/' ~ frigate_camera_2_sub_channel
+        ),
+        'audio_mode': frigate_camera_2_audio_mode,
+        'record_output_args': frigate_camera_2_record_output_args,
+        'ffmpeg_retry_interval': frigate_camera_2_ffmpeg_retry_interval,
+        'two_way_talk': frigate_camera_2_two_way_talk,
+        'record_from_camera': frigate_camera_2_record_from_camera,
+        'enable_audio_detection': frigate_camera_2_enable_audio_detection,
+        'objects_track': frigate_camera_2_objects_track,
+        'objects_filters': frigate_camera_2_objects_filters,
+        'detect_enabled': frigate_camera_2_detect_enabled,
+        'detect_fps': frigate_camera_2_detect_fps,
+        'detect_width': frigate_camera_2_detect_width,
+        'detect_height': frigate_camera_2_detect_height,
+        'snapshots_enabled': frigate_camera_2_snapshots_enabled,
+        'snapshots_bounding_box': frigate_camera_2_snapshots_bounding_box,
+        'snapshots_required_zones': frigate_camera_2_snapshots_required_zones,
+        'snapshots_retain_days': frigate_camera_2_snapshots_retain_days,
+        'motion_masks': frigate_camera_2_motion_masks,
+        'record_enabled': frigate_camera_2_record_enabled,
+        'record_continuous_days': frigate_camera_2_record_continuous_days,
+        'record_alert_days': frigate_camera_2_record_alert_days,
+        'record_detection_days': frigate_camera_2_record_detection_days,
+        'notifications_enabled': frigate_camera_2_notifications_enabled,
+        'review_alert_labels': frigate_camera_2_review_alert_labels,
+        'review_alert_required_zones': frigate_camera_2_review_alert_required_zones,
+        'zones': frigate_camera_2_zones
+      }] if frigate_camera_2_enabled else []
+    ) + frigate_cameras_extra
+  }}
+
+# Recording watchdog: restarts the Frigate container when Frigate discards
+# recording segments with "Invalid or missing video stream" and cannot recover
+# on its own. A broken camera produces ~6 warnings/minute, so the threshold
+# means roughly 2 minutes of sustained breakage before a restart.
+frigate_watchdog_window_seconds: 300
+frigate_watchdog_discard_threshold: 12
+frigate_watchdog_min_uptime_seconds: 300
+# A restart is only spent when the camera itself is reachable and delivering
+# video (see camera_video_flowing in the watchdog script). The budget caps how
+# often a flapping camera may interrupt healthy cameras.
+frigate_watchdog_max_restarts_per_day: 3
+frigate_watchdog_on_calendar: "*-*-* *:*:00"
+frigate_watchdog_state_dir: /var/lib/frigate-watchdog
+# Notify-only checks: unreachable cameras, root + media disk usage, and segment health.
+frigate_watchdog_offline_threshold: 3
+frigate_watchdog_disk_paths: >-
+  {{
+    ['/', frigate_storage_root ~ '/media']
+    if (frigate_media_disk_label | length > 0)
+    else ['/']
+  }}
+frigate_watchdog_disk_threshold_percent: 85
+frigate_watchdog_segment_max_age_seconds: 240
+frigate_watchdog_segment_max_duration_seconds: 60
+frigate_watchdog_segment_min_video_duration_seconds: 1
+frigate_watchdog_segment_min_audio_duration_seconds: 1
+frigate_watchdog_segment_max_av_offset_seconds: 10
+frigate_watchdog_segment_bad_threshold: 3
+# Telegram alerts (via frigate-notify, spooled on disk and retried until
+# delivered). Both values come from GitHub secrets; leaving either empty
+# disables notifications.
+frigate_watchdog_telegram_bot_token: "{{ lookup('ansible.builtin.env', 'TELEGRAM_BOT_TOKEN') | default('', true) }}"
+frigate_watchdog_telegram_chat_id: "{{ lookup('ansible.builtin.env', 'TELEGRAM_CHAT_ID') | default('', true) }}"
+frigate_watchdog_spool_dir: /var/spool/frigate-notify
+frigate_watchdog_spool_max_files: 100
+# Optional dead-man's switch: ping this URL (e.g. a healthchecks.io check) on
+# every successful watchdog run so an external service alerts you when the
+# watchdog or the host itself stops running. Empty disables the ping.
+frigate_watchdog_healthcheck_url: "{{ lookup('ansible.builtin.env', 'FRIGATE_WATCHDOG_HEALTHCHECK_URL') | default('', true) }}"
+
+frigate_backup_dir: /srv/frigate/backups
+frigate_backup_keep_count: 14
+frigate_backup_on_calendar: "*-*-* 03:15:00"
