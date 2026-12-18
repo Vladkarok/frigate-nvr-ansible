@@ -433,6 +433,13 @@ frigate_watchdog_segment_min_video_duration_seconds: 1
 frigate_watchdog_segment_min_audio_duration_seconds: 1
 frigate_watchdog_segment_max_av_offset_seconds: 10
 frigate_watchdog_segment_bad_threshold: 3
+# Fallback offline alert: consecutive watchdog runs (one per minute) in which
+# the segment check sees camera_fps at 0 and recordings stopped. Catches an
+# outage even when Frigate's frame-read log lines stop matching (as happened
+# when 0.18 renamed the logger), while ~10 minutes keeps a short nightly
+# router reboot quiet. Shares the offline alert with the log-based check, so
+# a camera never gets two offline alerts for one outage.
+frigate_watchdog_segment_offline_threshold: 10
 # Telegram alerts (via frigate-notify, spooled on disk and retried until
 # delivered). Both values come from GitHub secrets; leaving either empty
 # disables notifications.

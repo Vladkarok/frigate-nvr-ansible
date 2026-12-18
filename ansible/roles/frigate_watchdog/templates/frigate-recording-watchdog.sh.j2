@@ -10,11 +10,18 @@
 #      State machine: ok -> restarted -> escalated; if the problem persists
 #      after a restart it alerts for manual attention instead of restart-looping.
 #      A clean window sends a recovery message and resets to ok.
-#   4. Cameras that are unreachable (frame-read failures): notify-only, since
-#      a container restart does not help when the camera itself is down.
-#   5. Recording segment health (staleness, missing video, PTS blowup, or
+#   4. Recording segment health (staleness, missing video, PTS blowup, or
 #      truncated audio tracks that freeze browser HLS playback): notify-only
-#      with hysteresis.
+#      with hysteresis. Also counts consecutive "offline" verdicts (camera_fps
+#      is 0 and recordings stopped) as a log-format-independent offline signal.
+#   5. Cameras that are unreachable: notify-only, since a container restart
+#      does not help when the camera itself is down. Two sources share one
+#      alert flag per camera (offline_<cam>), so a camera gets one alert and
+#      one recovery message per outage whichever source fires first:
+#        - Frigate's "Unable to read frames" log lines (fast), and
+#        - the segment check's "offline" verdict for N consecutive runs
+#          (fallback for when Frigate changes its log format again).
+#      Recovery needs both sources quiet, so it cannot flap.
 #   6. Optional dead-man ping so an external service alerts if this watchdog
 #      or the whole host stops running.
 set -euo pipefail
@@ -33,6 +40,7 @@ discard_threshold="{{ frigate_watchdog_discard_threshold }}"
 min_uptime_seconds="{{ frigate_watchdog_min_uptime_seconds }}"
 offline_threshold="{{ frigate_watchdog_offline_threshold }}"
 disk_paths=({% for p in frigate_watchdog_disk_paths %}"{{ p }}"{% if not loop.last %} {% endif %}{% endfor %})
+configured_cameras=({% for c in frigate_cameras %}"{{ c.name }}"{% if not loop.last %} {% endif %}{% endfor %})
 direct_record_cameras=({% for c in frigate_cameras %}{% if c.record_from_camera | default(false) %}"{{ c.name }}" {% endif %}{% endfor %})
 disk_threshold_percent="{{ frigate_watchdog_disk_threshold_percent }}"
 segment_max_age="{{ frigate_watchdog_segment_max_age_seconds }}"
@@ -41,6 +49,7 @@ segment_min_video_duration="{{ frigate_watchdog_segment_min_video_duration_secon
 segment_min_audio_duration="{{ frigate_watchdog_segment_min_audio_duration_seconds }}"
 segment_max_av_offset="{{ frigate_watchdog_segment_max_av_offset_seconds }}"
 segment_bad_threshold="{{ frigate_watchdog_segment_bad_threshold }}"
+segment_offline_threshold="{{ frigate_watchdog_segment_offline_threshold }}"
 healthcheck_url="{{ frigate_watchdog_healthcheck_url }}"
 max_restarts_per_day="{{ frigate_watchdog_max_restarts_per_day }}"
 
@@ -50,6 +59,10 @@ logs=""
 recent_logs=""
 since_seconds=0
 healthcheck_ok=1
+# Filled by check_segment_health: per-camera verdict of the latest segment
+# check, and whether the helper ran successfully this time.
+declare -A segment_status=()
+segment_check_ok=0
 
 finish() {
   if [ -n "${healthcheck_url}" ] && [ "${healthcheck_ok}" -eq 1 ]; then
@@ -79,13 +92,29 @@ print(sum(r.get("packets", 0)
 '
 }
 
-is_direct_record_camera() {
-  local cam
-  for cam in ${direct_record_cameras[@]+"${direct_record_cameras[@]}"}; do
-    [ "${cam}" = "$1" ] && return 0
+# in_list <needle> [items...]
+in_list() {
+  local needle="$1" item
+  shift
+  for item in "$@"; do
+    [ "${item}" = "${needle}" ] && return 0
   done
   return 1
 }
+
+is_configured_camera() { in_list "$1" ${configured_cameras[@]+"${configured_cameras[@]}"}; }
+is_direct_record_camera() { in_list "$1" ${direct_record_cameras[@]+"${direct_record_cameras[@]}"}; }
+
+# One offline alert flag per camera, shared by the log-based check and the
+# segment-check fallback, so whichever fires first owns the outage.
+raise_offline() {
+  local cam="$1" evidence="$2" flag="${state_dir}/offline_$1"
+  [ ! -f "${flag}" ] || return 0
+  "${notify}" "camera ${cam} appears offline (${evidence}); a container restart will not help, check the camera"
+  touch "${flag}"
+}
+
+clear_offline() { rm -f "${state_dir}/offline_$1" "${state_dir}/segment_offline_$1"; }
 
 camera_detect_flowing() {
   docker exec "${container}" curl -sf --max-time 8 \
@@ -219,31 +248,46 @@ check_recordings() {
   fi
 }
 
+# Frigate logs frame-read failures under "frigate.video" (<= 0.17) or a
+# sub-logger such as "frigate.video.ffmpeg" (0.18+); match both.
+offline_log_re="frigate\.video(\.[A-Za-z0-9_]+)*\s+ERROR\s+: "
+
+offline_log_count() {
+  grep -cP "${offline_log_re}\Q$1\E: ${offline_pattern}" <<<"${logs}" || true
+}
+
 check_cameras_offline() {
   local cam count flag
   while read -r cam; do
     [ -n "${cam}" ] || continue
-    count="$(grep -c "frigate\.video.*ERROR.*: ${cam}: ${offline_pattern}" <<<"${logs}" || true)"
-    flag="${state_dir}/offline_${cam}"
-    if [ "${count}" -ge "${offline_threshold}" ] && [ ! -f "${flag}" ]; then
-      "${notify}" "camera ${cam} appears offline (${count} frame-read failures in the last ${since_seconds}s); a container restart will not help, check the camera"
-      touch "${flag}"
+    is_configured_camera "${cam}" || continue
+    count="$(offline_log_count "${cam}")"
+    if [ "${count}" -ge "${offline_threshold}" ]; then
+      raise_offline "${cam}" "${count} frame-read failures in the last ${since_seconds}s"
     fi
-  done <<<"$(grep -oP "frigate\.video\s+ERROR\s+: \K[A-Za-z0-9_-]+(?=: ${offline_pattern})" <<<"${logs}" | sort -u || true)"
+  done <<<"$(grep -oP "${offline_log_re}\K[A-Za-z0-9_-]+(?=: ${offline_pattern})" <<<"${logs}" | sort -u || true)"
 
   for flag in "${state_dir}"/offline_*; do
     [ -e "${flag}" ] || continue
     cam="${flag##*/offline_}"
-    count="$(grep -c "frigate\.video.*ERROR.*: ${cam}: ${offline_pattern}" <<<"${logs}" || true)"
-    if [ "${count}" -eq 0 ]; then
-      "${notify}" "camera ${cam} is back online"
-      rm -f "${flag}"
+    if ! is_configured_camera "${cam}"; then
+      # Camera removed from config: drop its state without a recovery message.
+      clear_offline "${cam}"
+      continue
     fi
+    count="$(offline_log_count "${cam}")"
+    [ "${count}" -eq 0 ] || continue
+    # Only announce recovery when the segment check ran and does not still see
+    # the camera offline; otherwise a quiet log window would flap the alert.
+    [ "${segment_check_ok}" -eq 1 ] || continue
+    [ "${segment_status[${cam}]:-}" != "offline" ] || continue
+    "${notify}" "camera ${cam} is back online"
+    clear_offline "${cam}"
   done
 }
 
 check_segment_health() {
-  local output cam status reason count_file alert_file count seen_cams=" " flag
+  local output cam status reason count_file alert_file offline_count_file count seen_cams=" " flag
   local helper_fail_file="${state_dir}/segment_helper_fail"
   local helper_alert_file="${state_dir}/segment_helper_alert"
   local helper_fails
@@ -274,11 +318,15 @@ check_segment_health() {
     rm -f "${helper_alert_file}"
   fi
 
+  segment_check_ok=1
   while IFS=$'\t' read -r cam status reason; do
     [ -n "${cam}" ] || continue
     seen_cams="${seen_cams}${cam} "
+    segment_status["${cam}"]="${status}"
     count_file="${state_dir}/segment_bad_${cam}"
     alert_file="${state_dir}/segment_alert_${cam}"
+    offline_count_file="${state_dir}/segment_offline_${cam}"
+    [ "${status}" = "offline" ] || rm -f "${offline_count_file}"
     case "${status}" in
       bad)
         count="$(cat "${count_file}" 2>/dev/null || echo 0)"
@@ -298,18 +346,31 @@ check_segment_health() {
         fi
         ;;
       offline)
-        # Camera is offline (handled by check_cameras_offline); avoid false
-        # segment alerts during planned camera or network outages.
+        # camera_fps is 0 and recordings stopped. Not a segment problem, so no
+        # segment alert; count consecutive offline verdicts as the fallback
+        # offline signal in case Frigate's frame-read log lines stop matching.
+        # The threshold keeps brief planned outages (e.g. a nightly router
+        # reboot) quiet. Runs where the helper fails or the watchdog skips
+        # checks (container uptime gate) neither count nor reset.
         rm -f "${count_file}"
+        is_configured_camera "${cam}" || continue
+        count="$(cat "${offline_count_file}" 2>/dev/null || echo 0)"
+        [[ "${count}" =~ ^[0-9]+$ ]] || count=0
+        count=$((count + 1))
+        echo "${count}" > "${offline_count_file}"
+        if [ "${count}" -ge "${segment_offline_threshold}" ]; then
+          raise_offline "${cam}" "${count} consecutive checks: ${reason}"
+        fi
         ;;
     esac
   done <<<"${output}"
 
   # Clean up stale state files for cameras removed from config.
-  for flag in "${state_dir}"/segment_bad_* "${state_dir}"/segment_alert_*; do
+  for flag in "${state_dir}"/segment_bad_* "${state_dir}"/segment_alert_* "${state_dir}"/segment_offline_*; do
     [ -e "${flag}" ] || continue
     cam="${flag##*/segment_bad_}"
     cam="${cam##*/segment_alert_}"
+    cam="${cam##*/segment_offline_}"
     if [[ "${seen_cams}" != *" ${cam} "* ]]; then
       rm -f "${flag}"
     fi
@@ -336,6 +397,7 @@ recent_since=$((since_seconds < 60 ? since_seconds : 60))
 recent_logs="$(docker logs --since "${recent_since}s" "${container}" 2>&1)"
 
 check_recordings
-check_cameras_offline
+# Segment health runs first so the offline check can see its verdicts.
 check_segment_health
+check_cameras_offline
 finish
