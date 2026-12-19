@@ -137,7 +137,7 @@ class FrigateConfigTemplateTests(unittest.TestCase):
         self.assertEqual(outdoor["detect"]["fps"], 3)
         self.assertEqual(outdoor["detect"]["max_disappeared"], 90)
         self.assertEqual(outdoor["detect"]["stationary"]["interval"], 60)
-        self.assertEqual(outdoor["motion"]["skip_motion_threshold"], 0.45)
+        self.assertNotIn("skip_motion_threshold", outdoor["motion"])
         self.assertEqual(outdoor["motion"]["lightning_threshold"], 0.5)
         self.assertEqual(outdoor["objects"]["track"], ["car"])
         self.assertEqual(outdoor["objects"]["filters"]["car"], {"min_score": 0.6, "threshold": 0.72})

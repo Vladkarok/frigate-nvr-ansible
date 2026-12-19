@@ -201,9 +201,12 @@ frigate_camera_1_objects_filters:
     threshold: 0.72
 # Lightweight OpenVINO detection on camera 1 only (3 fps) for reliable
 # parking-zone alerts without spiking CPU load.
-# max_disappeared=90 (30s at 3 fps) + stationary.interval=60 keep already-parked
-# cars locked to the same event_id through floodlight glare or passing people;
-# skip_motion_threshold=0.45 ignores full-frame floodlight/IR-cut flips.
+# max_disappeared=90 (30s at 3 fps) + stationary.interval=60 + lightning_threshold=0.5
+# keep already-parked cars locked to the same event_id through floodlight glare or
+# passing people while recalibrating the background normally.
+# Do NOT set skip_motion_threshold on Frigate 0.18.4: ImprovedMotionDetector.detect()
+# returns early before cv2.accumulateWeighted(), permanently deadlocking avg_frame at
+# zeros on startup or after sunrise/floodlight shifts.
 frigate_camera_1_detect_enabled: true
 frigate_camera_1_detect_fps: 3
 frigate_camera_1_detect_width: 768
@@ -211,7 +214,7 @@ frigate_camera_1_detect_height: 432
 frigate_camera_1_detect_max_disappeared: 90
 frigate_camera_1_detect_stationary_interval: 60
 frigate_camera_1_motion_lightning_threshold: 0.5
-frigate_camera_1_motion_skip_motion_threshold: 0.45
+frigate_camera_1_motion_skip_motion_threshold: null
 frigate_camera_1_snapshots_enabled: true
 frigate_camera_1_snapshots_bounding_box: true
 frigate_camera_1_snapshots_required_zones:
