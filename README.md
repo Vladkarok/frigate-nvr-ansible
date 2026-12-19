@@ -10,8 +10,8 @@ Configuration is rendered from templates, validated inside an isolated Frigate c
 flowchart LR
   Cam["IP Cameras (RTSP)"] -->|Direct record| Frigate["Frigate 0.18 (Docker)"]
   Cam -->|On-demand live| go2rtc["go2rtc (bundled)"]
-  Frigate -->|MQTT frigate/events| Mosq["Mosquitto (internal only)"]
-  Mosq --> Notify["frigate-notify (Telegram)"]
+  Frigate -->|MQTT events + activity| Mosq["Mosquitto (internal only)"]
+  Mosq --> Notify["parking-notifier (Telegram)"]
   Frigate --> Media["/srv/frigate/media"]
   Frigate --> Config["/srv/frigate/config (SQLite + YAML)"]
 
@@ -29,7 +29,7 @@ flowchart LR
 |---|---|
 | `base` | Timezone, SSH hardening (`PermitRootLogin no`, `PasswordAuthentication no`), UFW, fail2ban, unattended-upgrades |
 | `docker` | Docker CE + pinned Compose plugin (`docker_compose_plugin_version`), `python3-requests`, JSON log rotation, optional mount guard for a dedicated media disk |
-| `frigate` | Isolated `--validate-config`, pre-upgrade stopped backup, Frigate + internal-only Mosquitto + optional `frigate-notify` sidecar |
+| `frigate` | Isolated `--validate-config`, pre-upgrade stopped backup, Frigate + internal-only Mosquitto + optional stateful `parking-notifier` sidecar |
 | `frigate_backup` | Nightly (`03:15`, up to 5 min timer jitter) online SQLite backup (`sqlite3.Connection.backup`) of `frigate.db`, `.jwt_secret`, and `config.yml` with `UMask=0077` and retention pruning |
 | `frigate_watchdog` | Minutely checks: single-shot restart on sustained segment-discard loops (only while camera video is flowing), `ffprobe` MP4 integrity alerts, offline-camera tracking, disk checks, disk-spooled Telegram alerts, healthchecks.io dead-man switch |
 | `monitoring` | Optional (runs when Zabbix vars/secrets are set): pinned Zabbix Agent 2 (outbound active checks + TLS PSK, no Docker socket access), root-owned cgroup v2 memory collector, custom Ansible module (`zabbix_frigate`) reconciling host, template, graphs, triggers, and dashboard via API |
@@ -43,7 +43,7 @@ flowchart LR
 - **Offline-camera alerts that survive log-format changes:** Frigate 0.18 renamed the frame-read failure logger from `frigate.video` to `frigate.video.ffmpeg`, which silently broke log-based offline detection. The watchdog now matches `frigate.video` and any sub-logger, and also treats `frigate_watchdog_segment_offline_threshold` (default 10) consecutive segment-check `offline` verdicts (`camera_fps` 0 and recordings stopped) as a fallback signal. Both share one alert flag per camera, so an outage gets one alert, and "back online" waits until both signals are clear.
 - **Frigate 0.18 relative-coordinate bug:** Frigate 0.18 compares coordinate strings lexicographically against `"1.0"`, so `"1.000"` triggers pixel-integer parsing and drops into safe mode. Masks and zones stay `<= 0.999` and are checked in unit tests.
 - **Night floodlight / Color↔IR false alarms:** Combines `motion.lightning_threshold: 0.5`, `detect.max_disappeared: 90` (30 s at 3 fps), `detect.stationary.interval: 60`, and zone `loitering_time: 15` to keep parked cars attached to one `event_id` while letting the motion background recalibrate. (`motion.skip_motion_threshold` is intentionally left unset on Frigate 0.18.4, where `ImprovedMotionDetector.detect()` returns early before `cv2.accumulateWeighted()` and permanently deadlocks background calibration.)
-- **Split Telegram zone routing without `koanf` slice loss:** `frigate-notify v0.5.4` overwrites YAML slices when merging env vars. Multi-profile credentials are rendered inline into root-only `0600` `frigate-notify.yml` (`no_log: true`), routing `parking_right` to a dedicated Telegram group and `parking_left` to the default chat (with single-chat fallback).
+- **Stateful arrival & departure Telegram notifications (`parking-notifier`):** Replaces `frigate-notify` with a non-root (`10001:10001`), read-only Python sidecar synced to Frigate's live tracker (`frigate/onConnect` -> `frigate/camera_activity` + `frigate/available`). Supports per-zone Telegram routing (`parking_right` arrival + 60 s confirmed departure with empty-bay photo and parked duration; `parking_left` arrival-only), disk-persisted state, camera-health / cold-start gates, captured-at-decision photos, and Telegram `retry_after` + supergroup migration handling.
 - **Pre-upgrade backup and optional dedicated media disk:** Config validation runs first in an isolated container; when `frigate_image_tag` changes, Ansible pauses the watchdog, stops Frigate, copies config + DB + Compose to `/srv/frigate/upgrade-backups/<timestamp>/`, and resumes the watchdog in `always:`. Setting `frigate_media_disk_label` (e.g. `frigate-media`) mounts a dedicated ext4 disk at `/srv/frigate/media` with `noatime` and refuses to mount over unmigrated files on `/`.
 
 ## Prerequisites & TLS note

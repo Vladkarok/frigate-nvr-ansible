@@ -1,0 +1,30 @@
+{% set _zones = [] -%}
+{% for profile in frigate_notify_telegram_profiles -%}
+{% for zone_name in profile.zones | default([]) -%}
+{% set _ = _zones.append({
+  'zone': zone_name,
+  'chat_id': (profile.chat_id | string | trim | int),
+  'track_departure': (profile.track_departure | default(zone_name in (frigate_notify_departure_zones | default([]))) | bool),
+  'departure_delay_seconds': (profile.departure_delay_seconds | default(frigate_notify_departure_delay_seconds) | int),
+}) -%}
+{% endfor -%}
+{% endfor -%}
+{{
+  {
+    'frigate_url': 'http://frigate:5000',
+    'public_url': 'https://' ~ frigate_hostname,
+    'timezone': frigate_timezone,
+    'mqtt': {
+      'host': frigate_mqtt_host,
+      'port': (frigate_mqtt_port | int),
+      'topic_prefix': 'frigate',
+      'client_id': 'parking-notifier',
+    },
+    'state_file': '/state/state.json',
+    'exclude_cameras': frigate_notify_exclude_cameras | default([]),
+    'labels': frigate_notify_allow_labels | default(['car']),
+    'min_score': (frigate_notify_min_score | float),
+    'zones': _zones,
+    'telegram_bot_token': frigate_notify_telegram_bot_token,
+  } | to_nice_json
+}}

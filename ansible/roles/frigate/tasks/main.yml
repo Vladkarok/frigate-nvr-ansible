@@ -203,27 +203,103 @@
       register: frigate_mosquitto_config
       when: frigate_mqtt_enabled | default(false)
 
-    - name: Render frigate-notify sidecar configuration
-      ansible.builtin.template:
-        src: frigate-notify.yml.j2
-        dest: "{{ frigate_compose_project_dir }}/frigate-notify.yml"
+    - name: Create isolated parking-notifier Docker build directory
+      ansible.builtin.file:
+        path: "{{ frigate_compose_project_dir }}/parking-notifier-build"
+        state: directory
         owner: root
         group: root
-        mode: "0600"
+        mode: "0755"
+      when: frigate_notify_enabled | default(false)
+
+    - name: Create parking-notifier runtime config directory
+      ansible.builtin.file:
+        path: "{{ frigate_compose_project_dir }}/parking-notifier"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: frigate_notify_enabled | default(false)
+
+    - name: Create parking-notifier state directory
+      ansible.builtin.file:
+        path: "{{ frigate_notify_state_dir }}"
+        state: directory
+        owner: "10001"
+        group: "10001"
+        mode: "0700"
+      when: frigate_notify_enabled | default(false)
+
+    - name: Install parking-notifier Dockerfile in isolated build context
+      ansible.builtin.copy:
+        src: parking-notifier.Dockerfile
+        dest: "{{ frigate_compose_project_dir }}/parking-notifier-build/Dockerfile"
+        owner: root
+        group: root
+        mode: "0644"
+      register: frigate_notify_dockerfile
+      when: frigate_notify_enabled | default(false)
+
+    - name: Install parking-notifier script
+      ansible.builtin.copy:
+        src: parking_notifier.py
+        dest: "{{ frigate_compose_project_dir }}/parking-notifier/parking_notifier.py"
+        owner: root
+        group: root
+        mode: "0755"
+      register: frigate_notify_script
+      when: frigate_notify_enabled | default(false)
+
+    - name: Render parking-notifier configuration outside build context
+      ansible.builtin.template:
+        src: parking-notifier.json.j2
+        dest: "{{ frigate_compose_project_dir }}/parking-notifier/config.json"
+        owner: "10001"
+        group: "10001"
+        mode: "0400"
       register: frigate_notify_config
       no_log: true
       when: frigate_notify_enabled | default(false)
 
-    - name: Remove frigate-notify sidecar configuration when disabled
+    - name: Stat parking-notifier artifacts for content-derived Compose tags and labels
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        checksum_algorithm: sha256
+      loop:
+        - name: dockerfile
+          path: "{{ frigate_compose_project_dir }}/parking-notifier-build/Dockerfile"
+        - name: script
+          path: "{{ frigate_compose_project_dir }}/parking-notifier/parking_notifier.py"
+        - name: config
+          path: "{{ frigate_compose_project_dir }}/parking-notifier/config.json"
+      loop_control:
+        label: "{{ item.name }}"
+      register: frigate_notify_artifact_stats
+      no_log: true
+      when: frigate_notify_enabled | default(false)
+
+    - name: Record parking-notifier artifact checksums
+      ansible.builtin.set_fact:
+        frigate_notify_dockerfile_sha: "{{ frigate_notify_artifact_stats.results[0].stat.checksum | default('local') }}"
+        frigate_notify_script_sha: "{{ frigate_notify_artifact_stats.results[1].stat.checksum | default('unknown') }}"
+        frigate_notify_config_sha: "{{ frigate_notify_artifact_stats.results[2].stat.checksum | default('unknown') }}"
+      no_log: true
+      when: frigate_notify_enabled | default(false)
+
+    - name: Remove parking-notifier config when disabled
       ansible.builtin.file:
-        path: "{{ frigate_compose_project_dir }}/frigate-notify.yml"
+        path: "{{ frigate_compose_project_dir }}/parking-notifier/config.json"
         state: absent
       when: not (frigate_notify_enabled | default(false))
 
-    - name: Remove legacy frigate-notify env file
+    - name: Remove legacy frigate-notify files
       ansible.builtin.file:
-        path: "{{ frigate_compose_project_dir }}/frigate-notify.env"
+        path: "{{ item }}"
         state: absent
+      loop:
+        - "{{ frigate_compose_project_dir }}/frigate-notify.yml"
+        - "{{ frigate_compose_project_dir }}/frigate-notify.env"
+        - "{{ frigate_compose_project_dir }}/parking-notifier/Dockerfile"
 
     - name: Render Frigate Docker Compose file
       ansible.builtin.template:
@@ -236,6 +312,7 @@
     - name: Launch Frigate stack
       community.docker.docker_compose_v2:
         project_src: "{{ frigate_compose_project_dir }}"
+        build: policy
         pull: missing
         remove_orphans: true
         state: present
@@ -285,12 +362,20 @@
       retries: 60
       delay: 3
 
-    - name: Restart frigate-notify after config changes
-      ansible.builtin.command: docker restart frigate-notify
-      changed_when: true
-      when:
-        - frigate_notify_enabled | default(false)
-        - frigate_notify_config.changed | default(false)
+    - name: Wait for parking-notifier health check
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - parking-notifier
+          - --format
+          - "{% raw %}{{.State.Health.Status}}{% endraw %}"
+      register: frigate_parking_notifier_health
+      changed_when: false
+      until: frigate_parking_notifier_health.stdout == 'healthy'
+      retries: 30
+      delay: 3
+      when: frigate_notify_enabled | default(false)
 
   always:
     - name: Restore recording watchdog timer

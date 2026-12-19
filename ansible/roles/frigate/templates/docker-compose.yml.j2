@@ -40,12 +40,35 @@ services:
       - frigate
 {% if frigate_notify_enabled | default(false) %}
 
-  frigate-notify:
-    image: ghcr.io/0x2142/frigate-notify:{{ frigate_notify_image_tag }}
-    container_name: frigate-notify
+  parking-notifier:
+    build:
+      context: {{ frigate_compose_project_dir }}/parking-notifier-build
+      dockerfile: Dockerfile
+    image: frigate-parking-notifier:{{ (frigate_notify_dockerfile_sha | default('local'))[:12] }}
+    pull_policy: build
+    container_name: parking-notifier
     restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    labels:
+      com.frigate.script-sha: "{{ frigate_notify_script_sha | default('unknown') }}"
+      com.frigate.config-sha: "{{ frigate_notify_config_sha | default('unknown') }}"
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import os, sys, time; p='/tmp/healthy'; sys.exit(0 if os.path.exists(p) and (time.time()-os.path.getmtime(p))<90 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     depends_on:
       frigate:
         condition: service_healthy
@@ -56,7 +79,9 @@ services:
     environment:
       TZ: {{ frigate_timezone }}
     volumes:
-      - {{ frigate_compose_project_dir }}/frigate-notify.yml:/app/config.yml:ro
+      - {{ frigate_compose_project_dir }}/parking-notifier/parking_notifier.py:/app/parking_notifier.py:ro
+      - {{ frigate_compose_project_dir }}/parking-notifier/config.json:/config/config.json:ro
+      - {{ frigate_notify_state_dir }}:/state
     networks:
       - frigate
 {% endif %}

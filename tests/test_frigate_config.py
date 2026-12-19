@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 GROUP_VARS = REPO_ROOT / "ansible/group_vars/all/main.yml"
 CONFIG_TEMPLATE = REPO_ROOT / "ansible/roles/frigate/templates/config.yml.j2"
 COMPOSE_TEMPLATE = REPO_ROOT / "ansible/roles/frigate/templates/docker-compose.yml.j2"
-NOTIFY_TEMPLATE = REPO_ROOT / "ansible/roles/frigate/templates/frigate-notify.yml.j2"
+NOTIFY_TEMPLATE = REPO_ROOT / "ansible/roles/frigate/templates/parking-notifier.json.j2"
 SEGMENT_CHECK = REPO_ROOT / "ansible/roles/frigate_watchdog/files/frigate-segment-check.py"
 
 
@@ -159,7 +159,7 @@ class FrigateConfigTemplateTests(unittest.TestCase):
         self.assertTrue(seg.camera_expects_audio(cfg["cameras"]["outdoor_cam"]))
         self.assertTrue(seg.camera_expects_audio(cfg["cameras"]["indoor_cam"]))
 
-    def test_frigate_notify_and_compose_render_cleanly(self):
+    def test_parking_notifier_and_compose_render_cleanly(self):
         notify = render_template(
             NOTIFY_TEMPLATE,
             {
@@ -169,27 +169,24 @@ class FrigateConfigTemplateTests(unittest.TestCase):
                 "FRIGATE_NOTIFY_TELEGRAM_CHAT_ID": "-1000000001",
             },
         )
-        self.assertEqual(notify["app"]["mode"], "events")
-        self.assertTrue(notify["frigate"]["mqtt"]["enabled"])
-        self.assertFalse(notify["frigate"]["webapi"]["enabled"])
-        self.assertEqual(notify["alerts"]["zones"]["unzoned"], "drop")
-        self.assertEqual(notify["alerts"]["zones"]["allow"], ["parking_left", "parking_right"])
-        self.assertEqual(notify["alerts"]["labels"]["allow"], ["car"])
-        self.assertTrue(notify["alerts"]["general"]["notify_once"])
-        self.assertTrue(notify["alerts"]["general"]["snap_bbox"])
-        # Two split Telegram profiles: 0 = parking_right (dedicated group), 1 = parking_left (default chat)
-        tg_profiles = notify["alerts"]["telegram"]
-        self.assertEqual(len(tg_profiles), 2)
-        self.assertEqual(tg_profiles[0]["chatid"], -1000000001)
-        self.assertEqual(tg_profiles[0]["filters"]["zones"], ["parking_right"])
-        self.assertEqual(tg_profiles[1]["chatid"], 111111111)
-        self.assertEqual(tg_profiles[1]["filters"]["zones"], ["parking_left"])
-        for prof in tg_profiles:
-            self.assertTrue(prof["enabled"])
-            self.assertEqual(prof["token"], "123:abc")
-            self.assertIn("{{ .Extra.ZoneList }}", prof["template"])
+        self.assertEqual(notify["frigate_url"], "http://frigate:5000")
+        self.assertEqual(notify["public_url"], "https://frigate.example.test")
+        self.assertEqual(notify["mqtt"]["host"], "mosquitto")
+        self.assertEqual(notify["mqtt"]["port"], 1883)
+        self.assertEqual(notify["exclude_cameras"], ["indoor_cam"])
+        self.assertEqual(notify["labels"], ["car"])
+        self.assertEqual(notify["min_score"], 70.0)
+        self.assertEqual(notify["telegram_bot_token"], "123:abc")
 
-        # Fallback to single combined profile when dedicated parking chat ID is unset
+        zones = {z["zone"]: z for z in notify["zones"]}
+        self.assertEqual(set(zones.keys()), {"parking_right", "parking_left"})
+        self.assertEqual(zones["parking_right"]["chat_id"], -1000000001)
+        self.assertTrue(zones["parking_right"]["track_departure"])
+        self.assertEqual(zones["parking_right"]["departure_delay_seconds"], 60)
+        self.assertEqual(zones["parking_left"]["chat_id"], 111111111)
+        self.assertFalse(zones["parking_left"]["track_departure"])
+
+        # Fallback to single chat when dedicated parking chat ID is unset
         notify_fallback = render_template(
             NOTIFY_TEMPLATE,
             {
@@ -199,10 +196,11 @@ class FrigateConfigTemplateTests(unittest.TestCase):
                 "FRIGATE_NOTIFY_TELEGRAM_CHAT_ID": "",
             },
         )
-        fb_profiles = notify_fallback["alerts"]["telegram"]
-        self.assertEqual(len(fb_profiles), 1)
-        self.assertEqual(fb_profiles[0]["chatid"], 111111111)
-        self.assertEqual(fb_profiles[0]["filters"]["zones"], ["parking_left", "parking_right"])
+        fb_zones = {z["zone"]: z for z in notify_fallback["zones"]}
+        self.assertEqual(fb_zones["parking_right"]["chat_id"], 111111111)
+        self.assertTrue(fb_zones["parking_right"]["track_departure"])
+        self.assertEqual(fb_zones["parking_left"]["chat_id"], 111111111)
+        self.assertFalse(fb_zones["parking_left"]["track_departure"])
 
         compose_with_tg = render_template(
             COMPOSE_TEMPLATE,
@@ -212,13 +210,19 @@ class FrigateConfigTemplateTests(unittest.TestCase):
                 "TELEGRAM_CHAT_ID": "999999",
             },
         )
-        self.assertEqual(set(compose_with_tg["services"].keys()), {"mosquitto", "frigate", "frigate-notify"})
+        self.assertEqual(set(compose_with_tg["services"].keys()), {"mosquitto", "frigate", "parking-notifier"})
         self.assertNotIn("ports", compose_with_tg["services"]["mosquitto"])
-        self.assertNotIn("ports", compose_with_tg["services"]["frigate-notify"])
-        self.assertNotIn("env_file", compose_with_tg["services"]["frigate-notify"])
+        pn = compose_with_tg["services"]["parking-notifier"]
+        self.assertNotIn("ports", pn)
+        self.assertEqual(pn["user"], "10001:10001")
+        self.assertEqual(pn["pull_policy"], "build")
+        self.assertTrue(pn["build"]["context"].endswith("/parking-notifier-build"))
+        self.assertTrue(pn["read_only"])
+        self.assertEqual(pn["cap_drop"], ["ALL"])
+        self.assertIn("healthcheck", pn)
         self.assertIn("127.0.0.1:8971:8971", compose_with_tg["services"]["frigate"]["ports"])
 
-        # Fallback to single combined profile when only dedicated parking chat ID is set
+        # Fallback to single chat when only dedicated parking chat ID is set
         notify_parking_only = render_template(
             NOTIFY_TEMPLATE,
             {
@@ -228,10 +232,9 @@ class FrigateConfigTemplateTests(unittest.TestCase):
                 "FRIGATE_NOTIFY_TELEGRAM_CHAT_ID": "-1000000001",
             },
         )
-        po_profiles = notify_parking_only["alerts"]["telegram"]
-        self.assertEqual(len(po_profiles), 1)
-        self.assertEqual(po_profiles[0]["chatid"], -1000000001)
-        self.assertEqual(po_profiles[0]["filters"]["zones"], ["parking_left", "parking_right"])
+        po_zones = {z["zone"]: z for z in notify_parking_only["zones"]}
+        self.assertEqual(po_zones["parking_right"]["chat_id"], -1000000001)
+        self.assertEqual(po_zones["parking_left"]["chat_id"], -1000000001)
 
         compose_no_tg = render_template(
             COMPOSE_TEMPLATE,
