@@ -130,17 +130,32 @@ class FrigateConfigTemplateTests(unittest.TestCase):
         # Internal MQTT broker is enabled for real-time sidecar events
         self.assertEqual(cfg["mqtt"], {"enabled": True, "host": "mosquitto", "port": 1883})
 
+        # OpenVINO detector uses YOLOv9-t 320x320 ONNX with COCO-80 labelmap
+        self.assertEqual(
+            cfg["model"],
+            {
+                "model_type": "yolo-generic",
+                "width": 320,
+                "height": 320,
+                "input_tensor": "nchw",
+                "input_pixel_format": "rgb",
+                "input_dtype": "float",
+                "path": "/config/model_cache/yolov9-t-320.onnx",
+                "labelmap_path": "/labelmap/coco-80.txt",
+            },
+        )
+
         # outdoor_cam runs lightweight 3 fps car detection + snapshots + two parking zones; indoor_cam stays off
         outdoor = cfg["cameras"]["outdoor_cam"]
         indoor = cfg["cameras"]["indoor_cam"]
         self.assertTrue(outdoor["detect"]["enabled"])
         self.assertEqual(outdoor["detect"]["fps"], 3)
         self.assertEqual(outdoor["detect"]["max_disappeared"], 90)
-        self.assertEqual(outdoor["detect"]["stationary"]["interval"], 60)
+        self.assertEqual(outdoor["detect"]["stationary"]["interval"], 300)
         self.assertNotIn("skip_motion_threshold", outdoor["motion"])
         self.assertEqual(outdoor["motion"]["lightning_threshold"], 0.5)
         self.assertEqual(outdoor["objects"]["track"], ["car"])
-        self.assertEqual(outdoor["objects"]["filters"]["car"], {"min_score": 0.6, "threshold": 0.72})
+        self.assertEqual(outdoor["objects"]["filters"]["car"], {"min_score": 0.45, "threshold": 0.6})
         self.assertTrue(outdoor["snapshots"]["enabled"])
         self.assertEqual(outdoor["snapshots"]["required_zones"], ["parking_left", "parking_right"])
         self.assertEqual(outdoor["review"]["alerts"]["required_zones"], ["parking_left", "parking_right"])
@@ -175,7 +190,7 @@ class FrigateConfigTemplateTests(unittest.TestCase):
         self.assertEqual(notify["mqtt"]["port"], 1883)
         self.assertEqual(notify["exclude_cameras"], ["indoor_cam"])
         self.assertEqual(notify["labels"], ["car"])
-        self.assertEqual(notify["min_score"], 70.0)
+        self.assertEqual(notify["min_score"], 58.0)
         self.assertEqual(notify["telegram_bot_token"], "123:abc")
 
         zones = {z["zone"]: z for z in notify["zones"]}
@@ -281,6 +296,13 @@ class FrigateConfigTemplateTests(unittest.TestCase):
         self.assertFalse(resolved["monitoring_enabled"])
         self.assertEqual(resolved["frigate_media_disk_label"], "")
         self.assertEqual(resolved["frigate_watchdog_disk_paths"], ["/"])
+
+    def test_yolov9_export_dockerfile_enforces_checksum_and_onnx_validation(self):
+        dockerfile = (REPO_ROOT / "ansible/roles/frigate/files/yolov9-export.Dockerfile").read_text()
+        self.assertIn("WEIGHTS_SHA256:?WEIGHTS_SHA256", dockerfile)
+        self.assertIn("sha256sum -c -", dockerfile)
+        self.assertIn("onnx.checker.check_model", dockerfile)
+        self.assertIn("weights_only=False", dockerfile)
 
 
 if __name__ == "__main__":

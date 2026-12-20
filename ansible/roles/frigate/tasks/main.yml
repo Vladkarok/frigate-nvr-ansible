@@ -47,6 +47,22 @@
     label: "{{ item.zones | join(',') }}"
   when: frigate_notify_enabled | default(false)
 
+- name: Validate YOLOv9 model export settings
+  ansible.builtin.assert:
+    that:
+      - frigate_model_yolov9_size in ['t', 's', 'm', 'c', 'e']
+      - frigate_model_yolov9_imgsz | int >= 320
+      - (frigate_model_yolov9_imgsz | int) % 32 == 0
+      - frigate_model_width | int == frigate_model_yolov9_imgsz | int
+      - frigate_model_height | int == frigate_model_yolov9_imgsz | int
+      - frigate_model_path == '/config/model_cache/yolov9-' ~ frigate_model_yolov9_size ~ '-' ~ frigate_model_yolov9_imgsz ~ '.onnx'
+      - frigate_model_yolov9_weights_sha256 | default('') is regex('^[0-9a-f]{64}$')
+    fail_msg: >-
+      YOLOv9 export settings must match frigate_model_width, frigate_model_height,
+      frigate_model_path (/config/model_cache/yolov9-<size>-<imgsz>.onnx), and provide
+      a 64-character lowercase hex frigate_model_yolov9_weights_sha256.
+  when: frigate_model_export_yolov9 | default(false)
+
 - name: Verify dedicated Frigate media disk is mounted before deploying Frigate
   when: frigate_media_disk_label | default('') | length > 0
   block:
@@ -87,6 +103,150 @@
     name: "ghcr.io/blakeblackshear/frigate:{{ frigate_image_tag }}"
     source: pull
 
+- name: Ensure Frigate model cache directory exists
+  ansible.builtin.file:
+    path: "{{ frigate_storage_root }}/config/model_cache"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: frigate_model_export_yolov9 | default(false)
+
+- name: Check whether exported YOLOv9 ONNX model exists
+  ansible.builtin.stat:
+    path: "{{ frigate_storage_root }}/config/model_cache/yolov9-{{ frigate_model_yolov9_size }}-{{ frigate_model_yolov9_imgsz }}.onnx"
+  register: frigate_yolov9_model_stat
+  check_mode: false
+  when: frigate_model_export_yolov9 | default(false)
+
+- name: Compute expected YOLOv9 export build stamp
+  ansible.builtin.set_fact:
+    frigate_yolov9_expected_stamp: >-
+      {{
+        (
+          lookup('ansible.builtin.file', role_path ~ '/files/yolov9-export.Dockerfile')
+          ~ '|' ~ frigate_model_yolov9_size
+          ~ '|' ~ (frigate_model_yolov9_imgsz | string)
+          ~ '|' ~ frigate_model_yolov9_weights_sha256
+        ) | hash('sha256')
+      }}
+  when: frigate_model_export_yolov9 | default(false)
+
+- name: Read existing YOLOv9 export build stamp
+  ansible.builtin.slurp:
+    src: "{{ frigate_storage_root }}/config/model_cache/yolov9-{{ frigate_model_yolov9_size }}-{{ frigate_model_yolov9_imgsz }}.onnx.stamp"
+  register: frigate_yolov9_existing_stamp
+  failed_when: false
+  check_mode: false
+  when: frigate_model_export_yolov9 | default(false)
+
+- name: Export YOLOv9 ONNX model when missing or inputs changed
+  when:
+    - frigate_model_export_yolov9 | default(false)
+    - >-
+      not (
+        frigate_yolov9_model_stat.stat.exists | default(false)
+        and (frigate_yolov9_model_stat.stat.size | default(0)) > 0
+        and (
+          (frigate_yolov9_existing_stamp.content | default('') | b64decode | trim)
+          == frigate_yolov9_expected_stamp
+        )
+      )
+    - not ansible_check_mode
+  block:
+    - name: Create isolated YOLOv9 export directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: frigate-yolov9-export-
+      register: frigate_yolov9_export_dir
+
+    - name: Install YOLOv9 export Dockerfile
+      ansible.builtin.copy:
+        src: yolov9-export.Dockerfile
+        dest: "{{ frigate_yolov9_export_dir.path }}/Dockerfile"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Build and export YOLOv9 ONNX model via Docker BuildKit
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "1800"
+          - docker
+          - build
+          - --build-arg
+          - "MODEL_SIZE={{ frigate_model_yolov9_size }}"
+          - --build-arg
+          - "IMG_SIZE={{ frigate_model_yolov9_imgsz }}"
+          - --build-arg
+          - "WEIGHTS_SHA256={{ frigate_model_yolov9_weights_sha256 }}"
+          - --output
+          - "type=local,dest={{ frigate_yolov9_export_dir.path }}/out"
+          - "{{ frigate_yolov9_export_dir.path }}"
+      environment:
+        DOCKER_BUILDKIT: "1"
+      changed_when: true
+
+    - name: Install exported YOLOv9 ONNX model into model cache
+      ansible.builtin.copy:
+        src: "{{ frigate_yolov9_export_dir.path }}/out/yolov9-{{ frigate_model_yolov9_size }}-{{ frigate_model_yolov9_imgsz }}.onnx"
+        dest: "{{ frigate_storage_root }}/config/model_cache/yolov9-{{ frigate_model_yolov9_size }}-{{ frigate_model_yolov9_imgsz }}.onnx"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Bump installed YOLOv9 ONNX model mtime for restart detection
+      ansible.builtin.file:
+        path: "{{ frigate_storage_root }}/config/model_cache/yolov9-{{ frigate_model_yolov9_size }}-{{ frigate_model_yolov9_imgsz }}.onnx"
+        state: touch
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Write YOLOv9 export build stamp
+      ansible.builtin.copy:
+        content: "{{ frigate_yolov9_expected_stamp }}\n"
+        dest: "{{ frigate_storage_root }}/config/model_cache/yolov9-{{ frigate_model_yolov9_size }}-{{ frigate_model_yolov9_imgsz }}.onnx.stamp"
+        owner: root
+        group: root
+        mode: "0644"
+
+  always:
+    - name: Remove isolated YOLOv9 export directory
+      ansible.builtin.file:
+        path: "{{ frigate_yolov9_export_dir.path }}"
+        state: absent
+      when:
+        - frigate_yolov9_export_dir is defined
+        - frigate_yolov9_export_dir.path is defined
+
+- name: Verify YOLOv9 ONNX model compiles and infers in Frigate OpenVINO runtime
+  ansible.builtin.command:
+    argv:
+      - docker
+      - run
+      - --rm
+      - -v
+      - "{{ frigate_storage_root }}/config/model_cache:/m:ro"
+      - --entrypoint
+      - python3
+      - "ghcr.io/blakeblackshear/frigate:{{ frigate_image_tag }}"
+      - -u
+      - -c
+      - >-
+        import numpy as np, openvino as ov;
+        s = {{ frigate_model_yolov9_imgsz | int }};
+        m = ov.Core().compile_model('/m/yolov9-{{ frigate_model_yolov9_size }}-{{ frigate_model_yolov9_imgsz }}.onnx', 'CPU');
+        out = m(np.zeros((1, 3, s, s), dtype=np.float32))[0];
+        exp = (s // 8) ** 2 + (s // 16) ** 2 + (s // 32) ** 2;
+        assert tuple(out.shape) == (1, 84, exp), f'Unexpected ONNX output shape {out.shape}, expected (1, 84, {exp})'
+  changed_when: false
+  when:
+    - frigate_model_export_yolov9 | default(false)
+    - not ansible_check_mode
+
 - name: Create isolated configuration validation directory
   ansible.builtin.tempfile:
     state: directory
@@ -104,21 +264,24 @@
         mode: "0600"
       no_log: true
 
-    - name: Validate isolated Frigate configuration
+    - name: Validate isolated Frigate configuration strictly without safe-mode fallback
       ansible.builtin.command:
-        argv:
-          - docker
-          - run
-          - --rm
-          - -v
-          - "{{ frigate_validation_directory.path }}:/config"
-          - --entrypoint
-          - python3
-          - "ghcr.io/blakeblackshear/frigate:{{ frigate_image_tag }}"
-          - -u
-          - -m
-          - frigate
-          - --validate-config
+        argv: >-
+          {{
+            [
+              'docker', 'run', '--rm',
+              '-v', frigate_validation_directory.path ~ ':/config'
+            ] + (
+              ['-v', frigate_storage_root ~ '/config/model_cache:/config/model_cache:ro']
+              if (frigate_model_export_yolov9 | default(false))
+              else []
+            ) + [
+              '--entrypoint', 'python3',
+              'ghcr.io/blakeblackshear/frigate:' ~ frigate_image_tag,
+              '-u', '-c',
+              "from frigate.config import FrigateConfig; cfg = FrigateConfig.load(install=True); assert not cfg.safe_mode, 'safe mode'"
+            ]
+          }}
       changed_when: false
       no_log: true
 
@@ -325,7 +488,7 @@
         - frigate_mqtt_enabled | default(false)
         - frigate_mosquitto_config.changed | default(false)
 
-    - name: Check whether Frigate config is newer than running container
+    - name: Check whether Frigate config or model is newer than running container
       ansible.builtin.shell: |
         set -euo pipefail
         started_raw=$(docker inspect -f '{% raw %}{{.State.StartedAt}}{% endraw %}' frigate 2>/dev/null || true)
@@ -335,15 +498,24 @@
           exit 0
         fi
         started_ns=$(date -d "$started_raw" +%s%N)
-        cfg_ns=$(date -r "$cfg_path" +%s%N)
-        echo $(( cfg_ns > started_ns ? 1 : 0 ))
+        artifacts=("$cfg_path")
+        {% if frigate_model_export_yolov9 | default(false) %}
+        artifacts+=("{{ frigate_storage_root }}/config/model_cache/yolov9-{{ frigate_model_yolov9_size }}-{{ frigate_model_yolov9_imgsz }}.onnx")
+        {% endif %}
+        for artifact in "${artifacts[@]}"; do
+          if [[ -f "$artifact" ]] && (( $(date -r "$artifact" +%s%N) > started_ns )); then
+            echo 1
+            exit 0
+          fi
+        done
+        echo 0
       args:
         executable: /bin/bash
       register: frigate_needs_restart
       changed_when: false
       check_mode: false
 
-    - name: Restart Frigate when config is newer than running container
+    - name: Restart Frigate when config or model is newer than running container
       ansible.builtin.command: docker restart --timeout 120 frigate
       changed_when: true
       when: (frigate_needs_restart.stdout | default('0') | trim) == '1'
@@ -360,6 +532,28 @@
       changed_when: false
       until: frigate_health.stdout == 'healthy'
       retries: 60
+      delay: 3
+
+    - name: Verify Frigate is out of safe mode with active detector
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - frigate
+          - python3
+          - -u
+          - -c
+          - >-
+            import json, urllib.request;
+            cfg = json.loads(urllib.request.urlopen('http://127.0.0.1:5000/api/config', timeout=10).read());
+            assert not cfg.get('safe_mode', True), 'Frigate started in safe mode';
+            stats = json.loads(urllib.request.urlopen('http://127.0.0.1:5000/api/stats', timeout=10).read());
+            det = stats.get('detectors', {}).get('{{ frigate_detector_name }}');
+            assert det is not None and det.get('pid', 0) > 0, f'Detector {{ frigate_detector_name }} not active: {det}'
+      register: frigate_runtime_check
+      changed_when: false
+      until: frigate_runtime_check.rc == 0
+      retries: 20
       delay: 3
 
     - name: Wait for parking-notifier health check

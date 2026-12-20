@@ -99,7 +99,7 @@ frigate_notify_allow_zones:
   - parking_right
 frigate_notify_allow_labels:
   - car
-frigate_notify_min_score: 70
+frigate_notify_min_score: 58
 frigate_webrtc_port: 8555
 frigate_webrtc_candidates:
   - "{{ frigate_hostname }}:{{ frigate_webrtc_port }}"
@@ -119,12 +119,21 @@ frigate_go2rtc_ffmpeg_templates:
 frigate_detector_name: ov
 frigate_detector_type: openvino
 frigate_detector_device: CPU
-frigate_model_width: 300
-frigate_model_height: 300
-frigate_model_input_tensor: nhwc
-frigate_model_input_pixel_format: bgr
-frigate_model_path: /openvino-model/ssdlite_mobilenet_v2.xml
-frigate_model_labelmap_path: /openvino-model/coco_91cl_bkgr.txt
+# YOLOv9-t 320x320 ONNX on OpenVINO CPU (~25 ms/inference on CPU).
+# Handles low-contrast night B&W IR scenes and partially occluded parked cars
+# far more reliably than ssdlite_mobilenet_v2 at similar CPU latency.
+frigate_model_type: yolo-generic
+frigate_model_width: 320
+frigate_model_height: 320
+frigate_model_input_tensor: nchw
+frigate_model_input_pixel_format: rgb
+frigate_model_input_dtype: float
+frigate_model_path: /config/model_cache/yolov9-t-320.onnx
+frigate_model_labelmap_path: /labelmap/coco-80.txt
+frigate_model_export_yolov9: true
+frigate_model_yolov9_size: t
+frigate_model_yolov9_imgsz: 320
+frigate_model_yolov9_weights_sha256: 61e080e964e65e32b884477c5e6344c607c7e02103d64649de810edaeb869803
 frigate_notifications_enabled: true
 frigate_notifications_email: "{{ lookup('ansible.builtin.env', 'FRIGATE_NOTIFICATIONS_EMAIL') | default('alerts@example.com', true) }}"
 frigate_notifications_cooldown: 10
@@ -200,13 +209,14 @@ frigate_camera_1_objects_track:
   - car
 frigate_camera_1_objects_filters:
   car:
-    min_score: 0.6
-    threshold: 0.72
+    min_score: 0.45
+    threshold: 0.6
 # Lightweight OpenVINO detection on camera 1 only (3 fps) for reliable
 # parking-zone alerts without spiking CPU load.
-# max_disappeared=90 (30s at 3 fps) + stationary.interval=60 + lightning_threshold=0.5
-# keep already-parked cars locked to the same event_id through floodlight glare or
-# passing people while recalibrating the background normally.
+# max_disappeared=90 (30s at 3 fps) + stationary.interval=300 (100s at 3 fps)
+# + lightning_threshold=0.5 keep already-parked cars locked to the same event_id
+# in B&W IR darkness while bounding worst-case departure delay to ~100s even if
+# headlights trigger motion recalibration during exit.
 # Do NOT set skip_motion_threshold on Frigate 0.18.4: ImprovedMotionDetector.detect()
 # returns early before cv2.accumulateWeighted(), permanently deadlocking avg_frame at
 # zeros on startup or after sunrise/floodlight shifts.
@@ -215,7 +225,7 @@ frigate_camera_1_detect_fps: 3
 frigate_camera_1_detect_width: 768
 frigate_camera_1_detect_height: 432
 frigate_camera_1_detect_max_disappeared: 90
-frigate_camera_1_detect_stationary_interval: 60
+frigate_camera_1_detect_stationary_interval: 300
 frigate_camera_1_motion_lightning_threshold: 0.5
 frigate_camera_1_motion_skip_motion_threshold: null
 frigate_camera_1_snapshots_enabled: true

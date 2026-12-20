@@ -16,10 +16,16 @@ detectors:
     device: {{ frigate_detector_device }}
 
 model:
+{% if frigate_model_type is defined and frigate_model_type is not none %}
+  model_type: {{ frigate_model_type }}
+{% endif %}
   width: {{ frigate_model_width }}
   height: {{ frigate_model_height }}
   input_tensor: {{ frigate_model_input_tensor }}
   input_pixel_format: {{ frigate_model_input_pixel_format }}
+{% if frigate_model_input_dtype is defined and frigate_model_input_dtype is not none %}
+  input_dtype: {{ frigate_model_input_dtype }}
+{% endif %}
   path: {{ frigate_model_path }}
   labelmap_path: {{ frigate_model_labelmap_path }}
 
