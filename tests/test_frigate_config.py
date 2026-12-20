@@ -130,7 +130,7 @@ class FrigateConfigTemplateTests(unittest.TestCase):
         # Internal MQTT broker is enabled for real-time sidecar events
         self.assertEqual(cfg["mqtt"], {"enabled": True, "host": "mosquitto", "port": 1883})
 
-        # OpenVINO detector uses YOLOv9-t 320x320 ONNX with COCO-80 labelmap
+        # OpenVINO detector uses YOLOv9-c 320x320 ONNX with COCO-80 labelmap
         self.assertEqual(
             cfg["model"],
             {
@@ -140,7 +140,7 @@ class FrigateConfigTemplateTests(unittest.TestCase):
                 "input_tensor": "nchw",
                 "input_pixel_format": "rgb",
                 "input_dtype": "float",
-                "path": "/config/model_cache/yolov9-t-320.onnx",
+                "path": "/config/model_cache/yolov9-c-320.onnx",
                 "labelmap_path": "/labelmap/coco-80.txt",
             },
         )
@@ -155,7 +155,7 @@ class FrigateConfigTemplateTests(unittest.TestCase):
         self.assertNotIn("skip_motion_threshold", outdoor["motion"])
         self.assertEqual(outdoor["motion"]["lightning_threshold"], 0.5)
         self.assertEqual(outdoor["objects"]["track"], ["car"])
-        self.assertEqual(outdoor["objects"]["filters"]["car"], {"min_score": 0.45, "threshold": 0.6})
+        self.assertEqual(outdoor["objects"]["filters"]["car"], {"min_score": 0.5, "threshold": 0.65})
         self.assertTrue(outdoor["snapshots"]["enabled"])
         self.assertEqual(outdoor["snapshots"]["required_zones"], ["parking_left", "parking_right"])
         self.assertEqual(outdoor["review"]["alerts"]["required_zones"], ["parking_left", "parking_right"])
@@ -190,7 +190,7 @@ class FrigateConfigTemplateTests(unittest.TestCase):
         self.assertEqual(notify["mqtt"]["port"], 1883)
         self.assertEqual(notify["exclude_cameras"], ["indoor_cam"])
         self.assertEqual(notify["labels"], ["car"])
-        self.assertEqual(notify["min_score"], 58.0)
+        self.assertEqual(notify["min_score"], 62.0)
         self.assertEqual(notify["telegram_bot_token"], "123:abc")
 
         zones = {z["zone"]: z for z in notify["zones"]}
